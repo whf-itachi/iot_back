@@ -329,7 +329,7 @@ async def device_detail_statistics(
 @router.get("/iot/alarms")
 async def device_alarms(
     device_name: str = Query("", description="设备名称模糊查询，留空表示全部所属设备"),
-    blade_name: str = Query("", description="叶片名称（叶片编号）精确匹配，留空表示不按叶片筛选"),
+    blade_name: str = Query("", description="叶片名称（叶片编号）精确匹配，需输入完整编号，留空表示不按叶片筛选"),
     alarm_keyword: str = Query("", description="告警内容关键词模糊查询，包含即命中，留空表示不按内容筛选"),
     start_date: str = Query("", description="告警开始日期 YYYY-MM-DD，留空表示不限开始（含全部历史）"),
     end_date: str = Query("", description="告警结束日期 YYYY-MM-DD，留空表示不限结束，传入时含当天"),
@@ -342,9 +342,9 @@ async def device_alarms(
 
     联合设备表返回设备名；支持按设备名、告警内容关键词、叶片名称、告警日期范围筛选。
     日期留空表示不限制该侧（可查全部历史）；若同时按叶片名筛选，两个时间条件取交集。
-    若按叶片名称筛选，会先核验该叶片是否在候选设备的加工记录中：
-    不在则通过 error 字段提示；在则按该叶片加工时间段(process_start~process_end)筛选告警，
-    并在 blade_range 中回显叶片加工时间范围。
+    若按叶片名称筛选（精确匹配完整叶片编号），会先核验该叶片是否在候选设备的加工记录中：
+    没有则通过 error 字段提示；有则按该叶片的加工时间段
+    (process_start~process_end) 过滤告警，并在 blade_range 中回显加工时间范围。
     """
     try:
         allowed = await _get_allowed_device_ids(db, current_user)

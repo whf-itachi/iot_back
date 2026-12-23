@@ -3,7 +3,7 @@ import asyncio
 import json
 import re
 from datetime import date, datetime, timedelta
-from sqlalchemy import select, desc, and_, func, case
+from sqlalchemy import select, desc, and_, func, case, distinct
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1312,11 +1312,11 @@ async def query_device_alarms(
           autoescape=True 把用户输入中的 % / _ / 转义符当字面量，避免通配符误匹配。
       - start_time / end_time：告警时间范围（毫秒时间戳，闭区间，均可选；留空表示不限制该侧）。
           与叶片名筛选带来的加工时间区间叠加时取交集（AND）。
-      - blade_name：叶片名称（叶片编号）精确匹配（可选）。
-          若该条件提供，会先在候选设备的 iot_process_log 中核验叶片是否存在：
-            - 不存在 → 返回 error（"该叶片未在加工记录中找到"），alarms 为空；
-            - 存在   → 取该叶片加工记录中最早的 process_start_time ~ 最晚的
-                       process_end_time 作为告警时间筛选区间，并回显 blade_range。
+      - blade_name：叶片名称（叶片编号）精确匹配（可选，需输入完整叶片编号）。
+          若该条件提供，会先在候选设备的 iot_process_log 中核验该叶片是否存在：
+            - 不存在 → 返回 error（"叶片「xxx」不在所选设备的加工记录中"），alarms 为空；
+            - 存在   → 告警时间需落在该叶片的加工时段 [process_start_time, process_end_time] 内，
+                       并回显 blade_range（加工时间起止）。
       - page / page_size：分页参数（均从 1 / 正数开始），避免一次性返回大量告警。
 
     返回：{"alarms": [...], "blade_range": {...}|None, "error": str|None,
@@ -1342,11 +1342,10 @@ async def query_device_alarms(
         return {"alarms": [], "blade_range": None, "error": msg, "total": 0, "page": page, "page_size": page_size}
 
     blade_range = None
-    alarm_start = None
-    alarm_end = None
+    blade_val = blade_name.strip() if blade_name else ""
 
-    # 2) 叶片名称特殊处理：先核验是否存在于候选设备的加工记录（精确匹配）
-    if blade_name:
+    # 2) 叶片名称特殊处理：先核验候选设备的加工记录中是否存在该叶片（精确匹配完整叶片编号）
+    if blade_val:
         bl_stmt = (
             select(
                 func.count(IotProcessLog.id).label("cnt"),
@@ -1354,22 +1353,20 @@ async def query_device_alarms(
                 func.max(IotProcessLog.process_end_time).label("max_end"),
             )
             .where(IotProcessLog.device_id.in_(candidate_ids))
-            .where(IotProcessLog.blade_id == blade_name.strip())
+            .where(IotProcessLog.blade_id == blade_val)
         )
         bl = (await db.execute(bl_stmt)).first()
         if not bl or not bl.cnt:
             return {
                 "alarms": [],
                 "blade_range": None,
-                "error": f"叶片「{blade_name}」不在所选设备的加工记录中",
+                "error": f"叶片「{blade_val}」不在所选设备的加工记录中（请填写完整叶片编号）",
                 "total": 0,
                 "page": page,
                 "page_size": page_size,
             }
-        alarm_start = bl.min_start
-        alarm_end = bl.max_end
         blade_range = {
-            "blade_name": blade_name,
+            "blade_name": blade_val,
             "start_time": bl.min_start,
             "end_time": bl.max_end,
         }
@@ -1385,10 +1382,21 @@ async def query_device_alarms(
         filter_conds.append(IotAlarm.alarm_time >= start_time)
     if end_time is not None:
         filter_conds.append(IotAlarm.alarm_time <= end_time)
-    if alarm_start is not None:
-        filter_conds.append(IotAlarm.alarm_time >= alarm_start)
-    if alarm_end is not None:
-        filter_conds.append(IotAlarm.alarm_time <= alarm_end)
+    if blade_val:
+        # 告警时间需落在该叶片实际加工时段内（同设备）
+        filter_conds.append(
+            select(1)
+            .where(
+                IotProcessLog.device_id == IotAlarm.device_id,
+                IotProcessLog.blade_id == blade_val,
+                IotProcessLog.process_start_time.isnot(None),
+                IotProcessLog.process_end_time.isnot(None),
+                IotAlarm.alarm_time.isnot(None),
+                IotAlarm.alarm_time >= IotProcessLog.process_start_time,
+                IotAlarm.alarm_time <= IotProcessLog.process_end_time,
+            )
+            .exists()
+        )
     if alarm_keyword and alarm_keyword.strip():
         filter_conds.append(
             IotAlarm.alarm_content.contains(alarm_keyword.strip(), autoescape=True)
