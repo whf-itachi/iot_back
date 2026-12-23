@@ -1,38 +1,40 @@
 """用户管理服务 — 角色层级：superadmin -> operateadmin -> admin -> employee"""
 import uuid
 import datetime
-from sqlalchemy import select, func
+from sqlalchemy import select, func, literal
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..models.user import SysUser
 from ..utils.security import hash_password, check_password_strength, ROLE_LEVEL, validate_user_parent
 
+# 上下级链最大深度（防御异常数据成环；正常业务链远小于该值）
+_MAX_SUBTREE_DEPTH = 100
 
-def _collect_subtree_ids(id_parent_pairs, root_id: str) -> set[str]:
-    """从 (id, parent_id) 序列中收集 root_id 及其所有后代 ID（带防环）。"""
-    if not root_id:
-        return set()
-    children: dict[str, list[str]] = {}
-    for uid, pid in id_parent_pairs:
-        if pid:
-            children.setdefault(pid, []).append(uid)
-    ids: set[str] = set()
-    stack = [root_id]
-    while stack:
-        cur = stack.pop()
-        if not cur or cur in ids:
-            continue
-        ids.add(cur)
-        stack.extend(children.get(cur, []))
-    return ids
+
+def _subtree_cte(root_id: str):
+    """构造递归 CTE：root_id 本人及其所有下级账号的 id 集合（在数据库内递归，不把全表读进内存）。"""
+    base = (
+        select(SysUser.id.label("id"), literal(0).label("depth"))
+        .where(SysUser.id == root_id)
+        .cte(name="visible_subtree", recursive=True)
+    )
+    recursive = (
+        select(SysUser.id.label("id"), (base.c.depth + 1).label("depth"))
+        .where(
+            SysUser.parent_id == base.c.id,
+            base.c.depth < _MAX_SUBTREE_DEPTH,
+        )
+    )
+    return base.union_all(recursive)
 
 
 async def get_subtree_ids(db: AsyncSession, root_id: str) -> set[str]:
-    """查询 root_id 本人及其所有下级账号的 ID 集合（带防环）。"""
+    """查询 root_id 本人及其所有下级账号的 ID 集合（递归 CTE 下推数据库，带深度防环）。"""
     if not root_id:
         return set()
-    result = await db.execute(select(SysUser.id, SysUser.parent_id))
-    return _collect_subtree_ids(result.all(), root_id)
+    subtree = _subtree_cte(root_id)
+    result = await db.execute(select(subtree.c.id))
+    return {row[0] for row in result.all()}
 
 
 async def get_user_list(
@@ -42,33 +44,44 @@ async def get_user_list(
     operator_id: str | None = None,
     operator_role: str | None = None,
 ) -> dict:
-    """按操作者角色过滤可见用户（非超管只能看到自己及下级链）。
+    """按操作者角色过滤可见用户并在 SQL 层完成计数 + 分页。
 
     - superadmin：全部用户；
-    - operateadmin / admin：本人 + 名下所有下级；
+    - operateadmin / admin：本人 + 名下所有下级（递归 CTE 作为子查询）；
     - employee：仅自己。
     """
-    result = await db.execute(select(SysUser).order_by(SysUser.create_time.desc()))
-    all_users = list(result.scalars().all())
+    page_no = max(1, page_no)
+    page_size = max(1, page_size)
 
+    conditions = []
     if operator_role == "superadmin":
-        visible = all_users
+        pass
     elif operator_role in ("operateadmin", "admin"):
         if not operator_id:
             return {"records": [], "total": 0}
-        # 复用已加载的用户列表计算子树，避免额外一次全表查询
-        subtree = _collect_subtree_ids(
-            [(u.id, u.parent_id) for u in all_users], operator_id
-        )
-        visible = [u for u in all_users if u.id in subtree]
+        subtree = _subtree_cte(operator_id)
+        conditions.append(SysUser.id.in_(select(subtree.c.id)))
     elif operator_role == "employee":
-        visible = [u for u in all_users if u.id == operator_id]
+        if not operator_id:
+            return {"records": [], "total": 0}
+        conditions.append(SysUser.id == operator_id)
     else:
         return {"records": [], "total": 0}
 
-    total = len(visible)
-    start = (page_no - 1) * page_size
-    records = visible[start: start + page_size]
+    count_stmt = select(func.count()).select_from(SysUser)
+    if conditions:
+        count_stmt = count_stmt.where(*conditions)
+    total = (await db.execute(count_stmt)).scalar() or 0
+
+    stmt = (
+        select(SysUser)
+        .order_by(SysUser.create_time.desc(), SysUser.id.desc())
+        .offset((page_no - 1) * page_size)
+        .limit(page_size)
+    )
+    if conditions:
+        stmt = stmt.where(*conditions)
+    records = (await db.execute(stmt)).scalars().all()
 
     return {
         "records": [

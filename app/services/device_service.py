@@ -83,30 +83,42 @@ async def get_device_list(
     tenant_id: int | None = None,
     allowed_ids: set[str] | None = None,
 ) -> dict:
-    """分页查询设备（支持过滤 + 租户隔离 + 设备范围过滤）
+    """分页查询设备（过滤 + 租户隔离 + 设备范围 + 数据库层计数/分页）
 
     allowed_ids 为 None 表示不限制（超管）；非 None 时仅返回集合内设备
     （与 iot 数据接口使用同一「本人及下级绑定设备」范围，防止接口直接越权）。
     """
-    if allowed_ids is not None and not allowed_ids:
-        return {"records": [], "total": 0}
-    stmt = select(IotDevice)
+    page_no = max(1, page_no)
+    page_size = max(1, page_size)
+    conditions = []
     if allowed_ids is not None:
-        stmt = stmt.where(IotDevice.id.in_(allowed_ids))
+        if not allowed_ids:
+            return {"records": [], "total": 0}
+        conditions.append(IotDevice.id.in_(allowed_ids))
     if state_value:
-        stmt = stmt.where(IotDevice.state_value == state_value)
+        conditions.append(IotDevice.state_value == state_value)
     if name:
-        stmt = stmt.where(IotDevice.name.like(f"%{name}%"))
+        conditions.append(IotDevice.name.like(f"%{name}%"))
     if tenant_id is not None and tenant_id != 0:
-        stmt = stmt.where(IotDevice.tenant_id == tenant_id)
-    stmt = stmt.order_by(IotDevice.name)
+        conditions.append(IotDevice.tenant_id == tenant_id)
 
+    count_stmt = select(func.count()).select_from(IotDevice)
+    if conditions:
+        count_stmt = count_stmt.where(and_(*conditions))
+    total = (await db.execute(count_stmt)).scalar() or 0
+    if total == 0:
+        return {"records": [], "total": 0}
+
+    stmt = (
+        select(IotDevice)
+        .order_by(IotDevice.name, IotDevice.id)
+        .offset((page_no - 1) * page_size)
+        .limit(page_size)
+    )
+    if conditions:
+        stmt = stmt.where(and_(*conditions))
     result = await db.execute(stmt)
-    all_devices = result.scalars().all()
-
-    total = len(all_devices)
-    start = (page_no - 1) * page_size
-    records = all_devices[start: start + page_size]
+    records = result.scalars().all()
 
     return {
         "records": [
@@ -211,23 +223,16 @@ async def get_my_device_ids(db: AsyncSession, user_id: str | None) -> set[str]:
         result = await db.execute(select(IotDevice.id))
         return {row[0] for row in result.all()}
 
-    # 按上下级链递归：可见自己及所有下级用户的绑定设备；员工无下级仅自己
-    device_ids: set[str] = set()
-    await _add_user_tree_devices(db, user_id, device_ids)
-    return device_ids
-
-
-async def _add_user_tree_devices(db: AsyncSession, user_id: str, device_ids: set, visited: set | None = None):
-    """递归收集用户及其所有下级用户的绑定设备（链上角色严格递减，天然有界，仍做防环）"""
-    if visited is None:
-        visited = set()
-    if not user_id or user_id in visited:
-        return
-    visited.add(user_id)
-    await _add_user_devices(db, user_id, device_ids)
-    result = await db.execute(select(SysUser.id).where(SysUser.parent_id == user_id))
-    for (child_id,) in result.all():
-        await _add_user_tree_devices(db, child_id, device_ids, visited)
+    # 非超管：一次递归 CTE 求出本人及所有下级用户，再与绑定表连接去重（避免逐用户 N+1 查询）
+    from .user_service import _subtree_cte
+    tree = _subtree_cte(user_id)
+    stmt = (
+        select(IotDeviceUser.device_id)
+        .where(IotDeviceUser.user_id.in_(select(tree.c.id)))
+        .distinct()
+    )
+    result = await db.execute(stmt)
+    return {row[0] for row in result.all() if row[0]}
 
 
 async def _collect_descendant_ids(db: AsyncSession, user_id: str, result_set: set) -> None:
@@ -237,14 +242,6 @@ async def _collect_descendant_ids(db: AsyncSession, user_id: str, result_set: se
         if child_id and child_id not in result_set:
             result_set.add(child_id)
             await _collect_descendant_ids(db, child_id, result_set)
-
-
-async def _add_user_devices(db: AsyncSession, user_id: str, device_ids: set):
-    result = await db.execute(
-        select(IotDeviceUser.device_id).where(IotDeviceUser.user_id == user_id)
-    )
-    for (device_id,) in result.all():
-        device_ids.add(device_id)
 
 
 async def get_user_device_ids(db: AsyncSession, user_id: str) -> list[str]:

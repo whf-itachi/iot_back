@@ -176,6 +176,10 @@ JetLinks 推送地址位于 `/webhook/event/*`；当 `.env` 设置了 `WEBHOOK_T
 - 租户可见范围：`GET /sys/tenant/list` 对 `superadmin` 返回全部租户；`operateadmin` / `admin` / `employee` 仅返回自己所属的租户（`tenant_id` 为空时返回空列表）。租户新增/编辑/删除、设备分配租户（`PUT /iot/admin/device/assign/{device_id}`）及设备同步（`/syncAll`、`/sync`、`/syncProducts`）仅 `superadmin` 可调用。
 - 用户租户分配：`POST /sys/user/add` 中非超管只能使用自己所属租户（传入其他租户返回 403，未传时自动取操作者所属租户）；`POST /iot/admin/device/user/assignTenant` 同样限制非超管只能分配自己所属的租户。前端用户管理里 `admin` 不展示租户选择，`operateadmin` 只显示自己所属租户。
 - 设备绑定/解绑：非超管只能在自身可见设备集合内操作；绑定沿上级链向上同步绑定（最多到超管），解绑递归清理所有下级用户的绑定。写操作都会记录到 `sys_operation_log`。
+- 查询下推：设备列表 `GET /device/list`、用户列表 `GET /sys/user/list`、统计分页 `GET /statistics/flatness`、告警列表 `GET /iot/alarms`、设备加工详情 `GET /statistics/device-detail`（`page` / `page_size`）、平面度叶片列表 `GET /flatness/blades` 均在 SQL 层完成 `COUNT` + `LIMIT/OFFSET`；其中平面度叶片列表先在 SQL 按 `(device_id, blade_id)` 聚合出 `before` / `after` 主键并过滤完整叶片，分组与分页在同一次查询用窗口函数带回总数（仅越界空页才补 COUNT），不再按原始行偏移补页。
+- 聚合去重：首页 `GET /statistics/flatness/summary` 用一条按日分桶的 SQL 同时算出总量、今日量、均值、合格数与趋势基数；加工统计用一次按设备分组聚合同时得到整体与分设备指标；OEE 复用同一次分组聚合，并用一次 `DISTINCT(设备, 日期)` 同时得到生产天数与设备数（共 2 条 SQL）；型号统计 1 条 SQL；报警 Top 用一条递归 CTE SQL 完成按内容分组、按 `-` 拆分与计数（只返回各故障项次数 + 总数），不再把全表或全量明细读入内存，也不重复扫描/递归。
+- 权限设备池：`get_my_device_ids` 非超管路径改为单条递归 CTE + 绑定表 `DISTINCT` 查询，替代按用户层级逐级 N+1 查询。
+- 索引前提：上述时间排序/时间过滤查询依赖 `iot_process_log` / `iot_flatness_data` 的 `event_time`、`(device_id, event_time)` 索引（模型已声明；存量库必须执行 `python migrate_add_time_index.py --apply` 才会真正存在，否则仍是全表扫描 + filesort）。
 - 修改账号名：必须登录，仅可修改 Token 对应账号自身的账号名。
 
 ## API 一览
@@ -190,13 +194,13 @@ JetLinks 推送地址位于 `/webhook/event/*`；当 `.env` 设置了 `WEBHOOK_T
 | 租户管理 | `/sys/tenant` | `GET /list`、`POST /add`、`PUT /edit`、`DELETE /delete` |
 | 设备管理 | `/iot/admin/device` | `POST /syncAll`、`/sync`、`/syncProducts`；`GET /list`、`/withBladeData`、`/myDeviceIds`、`/userDeviceIds/{user_id}`、`/{device_id}`、`/allBindings`、`/user/extension/all`、`/user/extension/{user_id}`；`POST /bindUser`、`/unbindUser`、`/cleanUserBindings/{user_id}`、`/user/assignTenant`、`/user/extension`（调整角色/所属管理员）；`PUT /assign/{device_id}`（设备分配租户） |
 | IoT 数据 | `/iot` | `GET /process-log/blades`、`/process-log/detail/{log_id}`、`/flatness/blades`、`/flatness/detail/{flatness_id}`；`GET /process-log/download`、`/flatness/download`；`POST /process-log/batch-download`、`/flatness/batch-download` |
-| 统计与告警 | `/iot` | `GET /statistics/flatness`、`/statistics/device-detail`、`/statistics/device-names`、`/alarms` |
+| 统计与告警 | `/iot` | `GET /statistics/flatness`（`offset` / `limit` 分页，默认 0/20）、`/statistics/flatness/summary`（首页聚合摘要）、`/statistics/device-detail`（`page` / `page_size` 分页 + 全量汇总统计）、`/statistics/device-names`、`/alarms`（`page` / `page_size` 分页） |
 | 报表中心 | `/iot/reports` | `GET /processing`、`/oee`、`/model`、`/alarm-top` 及各自 `/excel`；`GET /all/excel` 四合一工作簿。OEE 支持 `plannedHours`、`idealCycle` 参数，告警 Top 支持 `top` 参数；时间范围 `startTime` / `endTime`，筛选 `product` / `deviceName` |
 | Webhook | `/webhook/event` | 见「Webhook 数据接入」 |
 
 说明：
 - 列表与详情分离：加工日志 / 平面度列表接口仅返回摘要并支持后端分页（`page` / `pageSize`），点击某条后再按主键请求详情。
-- 平面度列表按 `(device_id, blade_id)` 聚合并只展示 `before` / `after` 均存在的叶片；分页时已处理边界，避免叶片被截断。
+- 平面度列表按 `(device_id, blade_id)` 聚合并只展示 `before` / `after` 均存在的叶片；分页在分组聚合结果上用 SQL `LIMIT/OFFSET` 完成，`total` 为完整叶片总数，翻页不缺失不重复。
 - 合格标准全项目统一为加工后平面度 `after_flatness ≤ 0.5mm`。
 - 注册顺序上，设备模块所有字面路径均写在 `/{device_id}` 之前，避免被路径参数误匹配。
 

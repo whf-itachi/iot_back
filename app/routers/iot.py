@@ -217,10 +217,12 @@ async def flatness_statistics(
     device_name: str = Query("", description="按设备名称过滤（精确匹配），留空表示不过滤"),
     blade_name: str = Query("", description="叶片名称（叶片编号）模糊查询，留空查询全部"),
     product: str = Query("", description="按产品筛选（IMM/HRS/DMM），留空表示不过滤"),
+    offset: int = Query(0, ge=0, description="分页偏移（0 = 最新一页，向更早数据递增）"),
+    limit: int = Query(20, ge=1, le=200, description="每页条数"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_auth),
 ):
-    """Flatness before/after comparison statistics — only for user's bound devices, with optional device-name / blade-name / product filtering"""
+    """Flatness before/after comparison statistics — SQL 分页（按时间倒序），仅返回当前用户可访问设备的数据。"""
     try:
         device_filter, allowed = await _build_device_filter(
             db, current_user, device_name=device_name or None, product=product or None
@@ -229,16 +231,43 @@ async def flatness_statistics(
             db,
             device_filter=device_filter,
             blade_name=blade_name or None,
+            offset=offset,
+            limit=limit,
         )
-        data = _filter_by_devices(data, allowed)
+        items = _filter_by_devices(data["items"], allowed)
         return {
             "success": True,
-            "message": f"{len(data)} records",
-            "results": data,
-            "total": len(data),
+            "message": f"{len(items)} records",
+            "results": items,
+            "total": data["total"],
+            "offset": offset,
+            "limit": limit,
         }
     except Exception as e:
         return {"success": False, "message": str(e), "results": [], "total": 0}
+
+
+@router.get("/iot/statistics/flatness/summary")
+async def flatness_statistics_summary(
+    device_name: str = Query("", description="按设备名称过滤（精确匹配），留空表示不过滤"),
+    blade_name: str = Query("", description="叶片名称（叶片编号）模糊查询，留空查询全部"),
+    product: str = Query("", description="按产品筛选（IMM/HRS/DMM），留空表示不过滤"),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(require_auth),
+):
+    """首页平面度摘要 — 计数/均值/合格数/趋势分组全部在 SQL 层聚合，不返回明细行。"""
+    try:
+        device_filter, _ = await _build_device_filter(
+            db, current_user, device_name=device_name or None, product=product or None
+        )
+        data = await webhook_service.query_flatness_summary(
+            db,
+            device_filter=device_filter,
+            blade_name=blade_name or None,
+        )
+        return {"success": True, **data}
+    except Exception as e:
+        return {"success": False, "message": str(e)}
 
 
 @router.get("/iot/statistics/device-detail")
@@ -247,22 +276,19 @@ async def device_detail_statistics(
     start_time: str = Query("", description="开始日期 YYYY-MM-DD，为空默认近一年"),
     end_time: str = Query("", description="结束日期 YYYY-MM-DD，为空默认现在"),
     blade_name: str = Query("", description="叶片名称（叶片编号）模糊查询，留空查询全部"),
+    page: int = Query(1, ge=1, description="页码，从 1 开始"),
+    page_size: int = Query(20, ge=1, le=200, description="每页条数"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_auth),
 ):
     """设备加工详情统计 — 仅返回当前用户可访问设备的数据。
 
-    返回该设备下叶片的加工信息汇总：
-      1. 加工的叶片数量
-      2. 叶片加工前平面度测量结果平均值
-      3. 叶片最后加工平面度结果的平均值
-      4. 平均铣磨深度
-      5. 平均加工时间（分钟）
-    字段为空或 0 的叶片不参与对应平均值统计。
+    汇总统计（叶片数 / 前后平面度均值 / 平均铣磨深度 / 平均加工时长）在 SQL 层聚合，
+    明细记录按页下发（SQL LIMIT/OFFSET），不再一次性读取该设备全部加工日志。
     """
     try:
         allowed = await _get_allowed_device_ids(db, current_user)
-        if allowed and device_id not in allowed:
+        if allowed is not None and device_id not in allowed:
             return {
                 "success": False,
                 "message": "无权访问该设备的加工数据",
@@ -277,6 +303,8 @@ async def device_detail_statistics(
             start_time_ms=start_ms,
             end_time_ms=end_ms,
             blade_keyword=blade_name or None,
+            page=page,
+            page_size=page_size,
         )
         stats = data["statistics"]
         return {
@@ -284,7 +312,9 @@ async def device_detail_statistics(
             "message": f"{stats['blade_count']} blades",
             "records": data["records"],
             "statistics": stats,
-            "total": stats["blade_count"],
+            "total": data["total"],
+            "page": data["page"],
+            "page_size": data["page_size"],
         }
     except Exception as e:
         return {

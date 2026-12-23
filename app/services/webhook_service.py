@@ -2,8 +2,8 @@
 import asyncio
 import json
 import re
-from datetime import datetime
-from sqlalchemy import select, desc, and_, func
+from datetime import date, datetime, timedelta
+from sqlalchemy import select, desc, and_, func, case
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +14,9 @@ from ..utils.logger import logger
 
 # 审计日志中统一使用的操作账号（超管）
 AUDIT_ACCOUNT = "admin"
+
+# 首页合格判定阈值（与 report_service.QUALIFY_THRESHOLD 保持一致）
+QUALIFY_THRESHOLD_FOR_DASHBOARD = 0.5
 
 
 async def save_event(
@@ -588,9 +591,9 @@ async def query_blade_list(
     供前端分页组件使用。列表只返回摘要 + before/after 各自的主键 id，
     完整明细由前端按 id 调 /iot/flatness/detail/{id} 获取。
 
-    由于每个 (设备,叶片) 在 iot_flatness_data 中最多 2 行（before/after），
-    分页时按"行"做 offset/limit 后再在 Python 中聚合；向后多抓 2 行 + 缓冲 6 行，
-    确保分页边界处的叶片不会因 before/after 跨页被截断而丢失。
+    分页在 SQL 层按 (device_id, blade_id) 聚合后执行：每个叶片取加工前/后主键 id、
+    最新事件时间；仅保留前/后记录都齐全的叶片，COUNT + ORDER BY + LIMIT/OFFSET
+    全部下推数据库，不再按原始行偏移后在 Python 补页。
     """
     page = max(1, page)
     page_size = max(1, page_size)
@@ -600,61 +603,70 @@ async def query_blade_list(
             return {"items": [], "total": 0}
         base_where.append(IotFlatnessData.device_id.in_(device_filter))
 
-    # distinct(设备,叶片) 总数
-    distinct_stmt = select(IotFlatnessData.device_id, IotFlatnessData.blade_id).distinct()
-    if base_where:
-        distinct_stmt = distinct_stmt.where(*base_where)
-    total = (await db.execute(select(func.count()).select_from(distinct_stmt.subquery()))).scalar() or 0
+    stage = func.lower(func.coalesce(IotFlatnessData.process_stage, ""))
+    before_id_expr = func.max(
+        case((stage == "before", IotFlatnessData.id), else_=None)
+    ).label("before_id")
+    after_id_expr = func.max(
+        case((stage == "after", IotFlatnessData.id), else_=None)
+    ).label("after_id")
+    sort_time_expr = func.max(IotFlatnessData.event_time).label("sort_time")
+    max_id_expr = func.max(IotFlatnessData.id).label("max_id")
+    measure_time_expr = func.max(IotFlatnessData.measure_time).label("measure_time")
+    device_name_expr = func.max(IotFlatnessData.device_name).label("device_name")
 
-    # 按行分页：每叶片最多 2 行；第 2 页起向后重叠 2 行，避免边界叶片被截断丢失
-    offset_rows = (page - 1) * page_size * 2
-    if page > 1:
-        offset_rows = max(0, offset_rows - 2)
-    limit_rows = page_size * 2 + 6
-
-    stmt = (
-        select(IotFlatnessData)
-        .order_by(desc(IotFlatnessData.event_time), desc(IotFlatnessData.id))
+    grouped_stmt = (
+        select(
+            IotFlatnessData.device_id.label("device_id"),
+            IotFlatnessData.blade_id.label("blade_id"),
+            before_id_expr,
+            after_id_expr,
+            sort_time_expr,
+            max_id_expr,
+            measure_time_expr,
+            device_name_expr,
+        )
+        .group_by(IotFlatnessData.device_id, IotFlatnessData.blade_id)
     )
     if base_where:
-        stmt = stmt.where(*base_where)
-    stmt = stmt.offset(offset_rows).limit(limit_rows)
-    result = await db.execute(stmt)
-    rows = result.scalars().all()
+        grouped_stmt = grouped_stmt.where(*base_where)
+    grouped = grouped_stmt.subquery()
 
-    # 按 (device_id, blade_id) 分组聚合；同名 blade_id 在不同设备上是不同个体，必须以 device_id 区分
-    blade_map: dict[tuple[str, str], dict] = {}
-    order: list[tuple[str, str]] = []
-    for r in rows:
-        bid = r.blade_id or f"unknown_{r.id}"
-        key = (r.device_id, bid)
-        if key not in blade_map:
-            blade_map[key] = {
-                "id": r.id,
-                "blade_id": bid,
-                "device_name": r.device_name,
-                "_deviceId": r.device_id,
-                "_sort_time": r.event_time or 0,
-                "measure_time": r.measure_time,
-                "before_id": None,
-                "after_id": None,
-            }
-            order.append(key)
-        stage = (r.process_stage or "before").lower()
-        blade_map[key][f"{stage}_id"] = r.id
-        if not blade_map[key].get("measure_time") and r.measure_time:
-            blade_map[key]["measure_time"] = r.measure_time
+    # 完整叶片：加工前 + 加工后记录均存在。
+    # 用窗口函数在同一次分组结果上带回匹配总数，避免每页重复执行两次 GROUP BY；
+    # 仅当请求页越界（返回 0 行）时再补一次 COUNT 取得真实总数。
+    base = grouped_stmt.subquery()
+    valid_where = [base.c.before_id.isnot(None), base.c.after_id.isnot(None)]
+    total_window = func.count().over().label("total_count")
+    page_stmt = (
+        select(base, total_window)
+        .where(*valid_where)
+        .order_by(desc(base.c.sort_time), desc(base.c.max_id))
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    rows = (await db.execute(page_stmt)).all()
+    if rows:
+        total = int(rows[0].total_count or 0)
+    else:
+        total = (
+            await db.execute(select(func.count()).select_from(base).where(*valid_where))
+        ).scalar() or 0
 
-    # 仅保留 before/after 都齐全的完整叶片，截取本页 page_size 个（最新的在最前）
-    items = []
-    for key in order:
-        g = blade_map[key]
-        if g.get("before_id") is None or g.get("after_id") is None:
-            continue
-        items.append(g)
-        if len(items) >= page_size:
-            break
-    return {"items": items, "total": total}
+    items = [
+        {
+            "id": r.max_id,
+            "blade_id": r.blade_id,
+            "device_name": r.device_name,
+            "_deviceId": r.device_id,
+            "_sort_time": r.sort_time or 0,
+            "measure_time": r.measure_time,
+            "before_id": r.before_id,
+            "after_id": r.after_id,
+        }
+        for r in rows
+    ]
+    return {"items": items, "total": int(total)}
 
 
 async def query_flatness_by_id(
@@ -884,53 +896,82 @@ async def query_flatness_for_download(
 DOWNLOAD_MAX_ROWS = 200_000
 
 
+def _flatness_log_conditions(
+    device_filter: set[str] | None,
+    blade_name: str | None,
+) -> list | None:
+    """平面度统计/摘要共用过滤条件；device_filter 为空集时返回 None（无可用设备）。"""
+    conditions = []
+    if device_filter is not None:
+        if not device_filter:
+            return None
+        conditions.append(IotProcessLog.device_id.in_(device_filter))
+    if blade_name:
+        conditions.append(IotProcessLog.blade_id.like(f"%{blade_name}%"))
+    return conditions
+
+
 async def query_flatness_statistics(
     db: AsyncSession,
     device_filter: set[str] | None = None,
     blade_name: str | None = None,
-) -> list[dict]:
-    """查询叶片的加工前后平面度对比统计
+    offset: int = 0,
+    limit: int = 20,
+) -> dict:
+    """查询叶片的加工前后平面度对比统计（SQL 层计数 + 分页，不再返回全量记录）。
 
-    从 iot_process_log 中提取每片叶子的 before_flatness / after_flatness，
-    计算变化量。注：写入侧已对 (device_id, blade_id) 做 upsert，每个 (device, blade)
-    仅保留最新一条，读取时无需再按 blade_id 去重。
+    返回 {"items": [...], "total": int}。
+    写入侧已对 (device_id, blade_id) 做 upsert，每个 (device, blade) 恒为 1 行。
     过滤条件：
       - device_filter：设备ID集合（按登录用户可访问设备隔离），None 表示不按设备过滤；
-        空集表示「无可用设备」直接返回空。产品等维度由调用方解析为设备集合后传入。
+        空集表示「无可用设备」直接返回空。
       - blade_name：叶片编号（叶片名称）模糊查询，可选。
-    查询统一使用 device_id 过滤，不在数据表上按 device_name 过滤。
     """
+    conditions = _flatness_log_conditions(device_filter, blade_name)
+    if conditions is None:
+        return {"items": [], "total": 0}
 
-    conditions = []
-    if device_filter is not None:
-        if not device_filter:
-            return []
-        conditions.append(IotProcessLog.device_id.in_(device_filter))
-    if blade_name:
-        conditions.append(IotProcessLog.blade_id.like(f"%{blade_name}%"))
+    count_stmt = select(func.count()).select_from(IotProcessLog)
+    if conditions:
+        count_stmt = count_stmt.where(and_(*conditions))
+    total = int((await db.execute(count_stmt)).scalar() or 0)
+    if total == 0:
+        return {"items": [], "total": 0}
 
-    # 写入侧对 (device_id, blade_id) 做 upsert（最新一条覆盖），存储层每个 (device, blade) 恒为 1 行，
-    # 无需再按 blade_id 去重；按设备 + 时间过滤后直接取最新即可。
-    stmt = select(IotProcessLog)
+    offset = max(0, int(offset))
+    limit = max(1, min(int(limit), 200))
+    stmt = (
+        select(
+            IotProcessLog.blade_id,
+            IotProcessLog.device_name,
+            IotProcessLog.device_id,
+            IotProcessLog.before_flatness,
+            IotProcessLog.after_flatness,
+            IotProcessLog.mill_result,
+            IotProcessLog.operator,
+            IotProcessLog.process_start_time,
+            IotProcessLog.event_time,
+            IotProcessLog.mill_depth,
+            IotProcessLog.total_duration,
+        )
+        .order_by(desc(IotProcessLog.event_time), desc(IotProcessLog.id))
+        .offset(offset)
+        .limit(limit)
+    )
     if conditions:
         stmt = stmt.where(and_(*conditions))
-    stmt = stmt.order_by(desc(IotProcessLog.event_time), desc(IotProcessLog.id))
-
-    result = await db.execute(stmt)
-    rows = result.scalars().all()
+    rows = (await db.execute(stmt)).all()
 
     stats = []
     for r in rows:
-        bid = r.blade_id
         before_val = r.before_flatness
         after_val = r.after_flatness
         # 计算改善量：正值表示平面度变好
         improvement = None
         if before_val is not None and after_val is not None:
             improvement = round(before_val - after_val, 4)
-
         stats.append({
-            "blade_id": bid,
+            "blade_id": r.blade_id,
             "device_name": r.device_name,
             "_deviceId": r.device_id,
             "before_flatness": before_val,
@@ -943,9 +984,143 @@ async def query_flatness_statistics(
             "mill_depth": r.mill_depth,
             "total_duration": r.total_duration,
         })
+    return {"items": stats, "total": total}
 
-    # 按时间倒序，最新数据在最上面
-    return sorted(stats, key=lambda x: x.get("event_time") or 0, reverse=True)
+
+def _build_flatness_trend(daily: dict[str, int]) -> dict:
+    """按日汇总表构造首页 14 天 / 12 周 / 12 月趋势分桶（标签与前端原口径一致）。"""
+    daily_by_date = {}
+    for ds, count in daily.items():
+        try:
+            daily_by_date[date.fromisoformat(ds)] = int(count)
+        except (TypeError, ValueError):
+            continue
+
+    today = datetime.now().date()
+
+    day_list = []
+    for i in range(13, -1, -1):
+        d = today - timedelta(days=i)
+        day_list.append({
+            "label": d.strftime("%m-%d"),
+            "count": daily_by_date.get(d, 0),
+        })
+
+    dow = today.weekday()  # 周一=0，与前端 (getDay()+6)%7 一致
+    this_week_start = today - timedelta(days=dow)
+    week_list = []
+    for i in range(11, -1, -1):
+        s = this_week_start - timedelta(days=i * 7)
+        e = s + timedelta(days=7)
+        count = sum(v for d, v in daily_by_date.items() if s <= d < e)
+        week_list.append({"label": s.strftime("%m-%d"), "count": count})
+
+    month_list = []
+    for i in range(11, -1, -1):
+        y = today.year
+        m = today.month - i
+        while m <= 0:
+            m += 12
+            y -= 1
+        s = date(y, m, 1)
+        if m == 12:
+            e = date(y + 1, 1, 1)
+        else:
+            e = date(y, m + 1, 1)
+        count = sum(v for d, v in daily_by_date.items() if s <= d < e)
+        month_list.append({"label": f"{y}-{m:02d}", "count": count})
+
+    return {"day": day_list, "week": week_list, "month": month_list}
+
+
+async def query_flatness_summary(
+    db: AsyncSession,
+    device_filter: set[str] | None = None,
+    blade_name: str | None = None,
+) -> dict:
+    """首页平面度/叶片摘要——全部指标用一条 SQL 分组聚合完成。
+
+    按「本地日期」分桶（无法解析时间为 NULL 桶），同一次扫描内用条件聚合计算：
+    总片数、今日片数、加工时长的 SUM/COUNT、合格数、判定数；
+    Python 侧只对「日期桶数量级」的结果行求和并构造 14 天 / 12 周 / 12 月趋势，
+    不再为了摘要扫描两遍加工日志，也不返回明细行。
+    """
+    conditions = _flatness_log_conditions(device_filter, blade_name)
+    if conditions is None:
+        return {
+            "total": 0,
+            "today_count": 0,
+            "avg_duration": 0,
+            "duration_count": 0,
+            "qualified_count": 0,
+            "judged_count": 0,
+            "trend": _build_flatness_trend({}),
+        }
+
+    now = datetime.now()
+    today_start = datetime(now.year, now.month, now.day)
+    today_start_ms = int(today_start.timestamp() * 1000)
+    tomorrow_start_ms = int((today_start + timedelta(days=1)).timestamp() * 1000)
+    ts_expr = func.coalesce(
+        func.nullif(IotProcessLog.event_time, 0),
+        IotProcessLog.process_start_time,
+        0,
+    )
+    # ts_expr <= 0 / NULL 的脏数据归入 NULL 桶：计入总量，但不进趋势日期桶
+    day_bucket = case(
+        (ts_expr > 0, func.date_format(func.from_unixtime(ts_expr / 1000), "%Y-%m-%d")),
+        else_=None,
+    )
+
+    stmt = select(
+        day_bucket.label("day"),
+        func.count(IotProcessLog.id).label("cnt"),
+        func.coalesce(func.sum(case((
+            and_(ts_expr >= today_start_ms, ts_expr < tomorrow_start_ms), 1
+        ), else_=0)), 0).label("today_count"),
+        func.coalesce(func.sum(IotProcessLog.total_duration), 0).label("duration_sum"),
+        func.count(IotProcessLog.total_duration).label("duration_count"),
+        func.coalesce(func.sum(case((
+            and_(
+                IotProcessLog.after_flatness.isnot(None),
+                IotProcessLog.after_flatness <= QUALIFY_THRESHOLD_FOR_DASHBOARD,
+            ), 1
+        ), else_=0)), 0).label("qualified_count"),
+        func.coalesce(func.sum(case((
+            IotProcessLog.after_flatness.isnot(None), 1
+        ), else_=0)), 0).label("judged_count"),
+    ).group_by(day_bucket)
+    if conditions:
+        stmt = stmt.where(and_(*conditions))
+
+    rows = (await db.execute(stmt)).all()
+    total = 0
+    today_count = 0
+    duration_sum = 0.0
+    duration_count = 0
+    qualified_count = 0
+    judged_count = 0
+    daily: dict[str, int] = {}
+    for row in rows:
+        cnt = int(row.cnt or 0)
+        total += cnt
+        today_count += int(row.today_count or 0)
+        duration_sum += float(row.duration_sum or 0)
+        duration_count += int(row.duration_count or 0)
+        qualified_count += int(row.qualified_count or 0)
+        judged_count += int(row.judged_count or 0)
+        if row.day is not None:
+            daily[str(row.day)] = daily.get(str(row.day), 0) + cnt
+
+    return {
+        "total": total,
+        "today_count": today_count,
+        "avg_duration": round(duration_sum / duration_count, 4) if duration_count else 0,
+        "duration_count": duration_count,
+        "qualified_count": qualified_count,
+        "judged_count": judged_count,
+        "trend": _build_flatness_trend(daily),
+    }
 
 
 async def query_device_process_statistics(
@@ -954,20 +1129,24 @@ async def query_device_process_statistics(
     start_time_ms: int | None = None,
     end_time_ms: int | None = None,
     blade_keyword: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
 ) -> dict:
-    """查询某台设备的叶片加工信息统计（用于设备详情页）。
+    """查询某台设备的叶片加工信息统计（用于设备详情页），SQL 分页 + SQL 聚合。
 
     过滤条件：
       - device_id：必填，按设备 ID 精确匹配。
       - start_time_ms / end_time_ms：event_time（毫秒）闭区间过滤，均为可选。
       - blade_keyword：叶片编号（叶片名称）模糊查询，可选（留空表示全部）。
+      - page / page_size：明细分页（后端下发 LIMIT/OFFSET）；汇总统计基于全部过滤结果。
 
     统计规则：每台叶片因写入侧 upsert 恒为 1 行（即「最后加工」结果），无需读取时去重；
     若某叶片某字段为空或 0，则该字段不参与对应平均值计算。
 
-    返回：{"records": [...], "statistics": {...}}
+    返回：{"records": [...], "statistics": {...}, "total": int, "page": int, "page_size": int}
     """
-
+    page = max(1, page)
+    page_size = max(1, page_size)
     conditions = [IotProcessLog.device_id == device_id]
     if start_time_ms is not None:
         conditions.append(IotProcessLog.event_time >= start_time_ms)
@@ -975,16 +1154,45 @@ async def query_device_process_statistics(
         conditions.append(IotProcessLog.event_time <= end_time_ms)
     if blade_keyword:
         conditions.append(IotProcessLog.blade_id.like(f"%{blade_keyword}%"))
+    cond_expr = and_(*conditions)
 
-    # (device_id, blade_id) 写入侧已 upsert，本设备每叶片恒 1 行，无需按 blade_id 去重
+    # 总数与各字段有效值均值全部在 SQL 聚合（过滤 NULL 和 0 后 AVG，保持原口径）
+    def _avg_valid(col):
+        return func.avg(case((and_(col.isnot(None), col != 0), col), else_=None))
+
+    agg = (
+        await db.execute(
+            select(
+                func.count(IotProcessLog.id).label("total"),
+                _avg_valid(IotProcessLog.before_flatness).label("avg_before"),
+                _avg_valid(IotProcessLog.after_flatness).label("avg_after"),
+                _avg_valid(IotProcessLog.mill_depth).label("avg_depth"),
+                _avg_valid(IotProcessLog.total_duration).label("avg_duration"),
+            ).where(cond_expr)
+        )
+    ).one()
+    total = int(agg.total or 0)
+
+    def _round4(v):
+        return round(float(v), 4) if v is not None else None
+
+    statistics = {
+        "blade_count": total,
+        "avg_before_flatness": _round4(agg.avg_before),
+        "avg_after_flatness": _round4(agg.avg_after),
+        "avg_mill_depth": _round4(agg.avg_depth),
+        "avg_total_duration": _round4(agg.avg_duration),
+    }
+
+    # 当前页明细：按时间倒序取一页，不把全部叶片读入内存
     stmt = (
         select(IotProcessLog)
-        .where(and_(*conditions))
+        .where(cond_expr)
         .order_by(desc(IotProcessLog.event_time), desc(IotProcessLog.id))
+        .offset((page - 1) * page_size)
+        .limit(page_size)
     )
-
-    result = await db.execute(stmt)
-    rows = result.scalars().all()
+    rows = (await db.execute(stmt)).scalars().all()
 
     records = []
     for r in rows:
@@ -1004,29 +1212,7 @@ async def query_device_process_statistics(
             "event_time": r.event_time,
         })
 
-    # 按 event_time 倒序，最新数据在最上面
-    records.sort(key=lambda x: x.get("event_time") or 0, reverse=True)
-
-    # 汇总统计：字段为空或 0 不参与对应平均值
-    def _valid(val) -> bool:
-        return val is not None and val != 0
-
-    def _avg(values) -> float | None:
-        vals = [v for v in values if _valid(v)]
-        if not vals:
-            return None
-        return round(sum(vals) / len(vals), 4)
-
-    statistics = {
-        "blade_count": len(records),
-        "avg_before_flatness": _avg([r["before_flatness"] for r in records]),
-        "avg_after_flatness": _avg([r["after_flatness"] for r in records]),
-        "avg_mill_depth": _avg([r["mill_depth"] for r in records]),
-        # total_duration 落库单位为分钟(Min)
-        "avg_total_duration": _avg([r["total_duration"] for r in records]),
-    }
-
-    return {"records": records, "statistics": statistics}
+    return {"records": records, "statistics": statistics, "total": total, "page": page, "page_size": page_size}
 
 
 async def query_device_names(
