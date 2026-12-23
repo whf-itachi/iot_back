@@ -4,9 +4,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..models.tenant import SysTenant
 
 
-async def get_tenant_list(db: AsyncSession, page_no: int = 1, page_size: int = 200) -> dict:
-    """分页查询租户列表"""
+async def get_tenant_list(
+    db: AsyncSession,
+    page_no: int = 1,
+    page_size: int = 200,
+    tenant_id: int | None = None,
+) -> dict:
+    """分页查询租户列表；传入 tenant_id 时仅返回该租户（非超管隔离用）"""
     stmt = select(SysTenant).order_by(SysTenant.id)
+    if tenant_id is not None:
+        stmt = stmt.where(SysTenant.id == tenant_id)
     result = await db.execute(stmt)
     all_tenants = result.scalars().all()
 

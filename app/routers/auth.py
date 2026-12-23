@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from ..database import get_db
 from ..schemas.response import Result
 from ..services import auth_service, operation_log_service
-from ..utils.security import get_current_user, decode_token, create_access_token, create_refresh_token
+from ..utils.security import get_current_user, decode_token, create_access_token, create_refresh_token, get_db_role
 from ..utils.ip import get_client_ip
 from ..models.user import SysUser
 
@@ -108,9 +108,8 @@ async def change_password(
         # 已登录用户：重新签发 Token 以保持会话一致（账号名变化时用户名同步更新）
         result = None
         if user_id:
-            new_token = create_access_token(
-                user_id, change_result["new_username"], current_user.get("role", "employee")
-            )
+            role = await get_db_role(db, user_id) or "employee"
+            new_token = create_access_token(user_id, change_result["new_username"], role)
             new_refresh = create_refresh_token(user_id)
             result = {
                 "token": new_token,
@@ -118,7 +117,7 @@ async def change_password(
                 "userInfo": {
                     "id": user_id,
                     "username": change_result["new_username"],
-                    "role": current_user.get("role", "employee"),
+                    "role": role,
                 },
             }
         return Result.ok(result, "修改成功")

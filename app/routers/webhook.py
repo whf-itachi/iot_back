@@ -310,7 +310,7 @@ async def list_alarms(
             start_time = one_year_ago_ms
         if end_time is None:
             end_time = now_ms
-        allowed = set(await get_my_device_ids(db, current_user.get("username", "")))
+        allowed = set(await get_my_device_ids(db, user_id=current_user.get("sub", "")))
         rows = await webhook_service.query_alarms(
             db, device_id=device_id, start_time=start_time, end_time=end_time, limit=limit,
             allowed_ids=allowed,

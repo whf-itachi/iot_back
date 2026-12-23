@@ -122,7 +122,11 @@ async def get_current_user(
     """可选认证 — 某些端点不需要强制登录"""
     if credentials is None:
         return {}
-    return decode_token(credentials.credentials)
+    payload = decode_token(credentials.credentials)
+    token_type = payload.get("type")
+    if token_type and token_type != "access":
+        raise HTTPException(status_code=401, detail="请使用 Access Token")
+    return payload
 
 
 async def require_auth(
@@ -143,39 +147,215 @@ async def require_admin(
     current_user: dict = Depends(require_auth),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """要求管理员及以上角色。优先从 JWT 读角色（零查询），旧 Token 回退查库"""
-    from ..models.user import SysUser
-    role = current_user.get("role", "")
-    if not role:
-        # 兼容旧 Token（无 role 字段），查库兜底
-        result = await db.execute(
-            select(SysUser.role_type).where(SysUser.id == current_user.get("sub"))
-        )
-        role = result.scalar_one_or_none() or ""
-    if role not in ("admin", "superadmin"):
+    """要求管理员及以上角色（admin / operateadmin / superadmin），以数据库当前角色为准"""
+    role = await get_db_role(db, current_user.get("sub", ""))
+    if role not in ("admin", "operateadmin", "superadmin"):
         raise HTTPException(status_code=403, detail="仅管理员可执行此操作")
     return current_user
 
 
-async def check_in_my_chain(db: AsyncSession, operator: dict, target_user_id: str) -> None:
-    """权限检查：superadmin 可操作任何人；其他人只能操作自己名下（沿 parent_id 链向上查找）"""
+# ==================== 角色与权限 ====================
+
+# 角色等级：数值越大权限越高
+# employee(员工) < admin(管理员) < operateadmin(实施管理员) < superadmin(超级管理员)
+ROLE_LEVEL = {"employee": 1, "admin": 2, "operateadmin": 3, "superadmin": 4}
+ADMIN_ROLES = ("admin", "operateadmin", "superadmin")
+MANAGER_ROLES = ("operateadmin", "superadmin")
+
+# 各角色可授予（创建/调整）的角色范围：
+# - superadmin 可授予全部角色；
+# - operateadmin 可创建/管理 admin 与 employee（不可授予 superadmin/operateadmin）；
+# - admin 只能创建/管理自己名下的 employee；
+# - employee 无用户管理权限。
+GRANTABLE_ROLES = {
+    "superadmin": {"superadmin", "operateadmin", "admin", "employee"},
+    "operateadmin": {"admin", "employee"},
+    "admin": {"employee"},
+    "employee": set(),
+}
+
+
+async def get_db_role(db: AsyncSession, user_id: str) -> str:
+    """查询数据库中的当前角色（不信任可能过期的 JWT 角色）"""
     from ..models.user import SysUser
-    role = operator.get("role", "")
-    if role == "superadmin":
+    if not user_id:
+        return ""
+    result = await db.execute(select(SysUser.role_type).where(SysUser.id == user_id))
+    return result.scalar_one_or_none() or ""
+
+
+async def ensure_can_grant_role(db: AsyncSession, operator: dict, new_role: str) -> str:
+    """校验操作者是否有权把用户设为 new_role，返回操作者当前角色（以数据库为准）。"""
+    if new_role not in ROLE_LEVEL:
+        raise HTTPException(status_code=400, detail="非法角色类型")
+    operator_role = await get_db_role(db, operator.get("sub", ""))
+    allowed = GRANTABLE_ROLES.get(operator_role, set())
+    if new_role not in allowed:
+        if new_role == "superadmin":
+            raise HTTPException(status_code=403, detail="仅超级管理员可授予超级管理员角色")
+        if ROLE_LEVEL[new_role] > ROLE_LEVEL.get(operator_role, 0):
+            raise HTTPException(status_code=403, detail="不能授予高于自己的角色")
+        raise HTTPException(status_code=403, detail="无权授予该角色")
+    return operator_role
+
+
+# 各角色允许的直属上级角色（保留上下级链，但按角色严格限制）：
+# - superadmin 无上级；
+# - operateadmin 只能挂在 operateadmin / superadmin 下；
+# - admin 可挂在非员工账号下（admin / operateadmin / superadmin）；
+# - employee 只能挂在 admin 下（员工下面不能再挂人）。
+ALLOWED_PARENT_ROLES = {
+    "superadmin": set(),
+    "operateadmin": {"superadmin", "operateadmin"},
+    "admin": {"admin", "operateadmin", "superadmin"},
+    "employee": {"admin"},
+}
+
+# 反推：某角色作为上级时，允许挂哪些下级角色
+CHILD_ROLES_BY_PARENT = {
+    "superadmin": {"operateadmin", "admin"},
+    "operateadmin": {"operateadmin", "admin"},
+    "admin": {"admin", "employee"},
+    "employee": set(),
+}
+
+
+async def validate_user_children(
+    db: AsyncSession, user_id: str, new_role: str, old_role: str | None = None
+) -> None:
+    """校验把 user_id 调整为 new_role 后，其名下直属下级角色是否仍然合法。
+
+    - 升级调整（如 admin -> operateadmin）保留原有下级关系，不因下级角色报错；
+    - 降级/平级调整时，名下存在不兼容下级则拒绝；
+    - 重点防止：名下有员工/下级的账号被降级为员工。
+    """
+    from ..models.user import SysUser
+    if not user_id:
         return
+    if old_role and ROLE_LEVEL.get(new_role, 0) > ROLE_LEVEL.get(old_role, 0):
+        return
+    result = await db.execute(
+        select(SysUser.id, SysUser.role_type).where(SysUser.parent_id == user_id)
+    )
+    rows = result.all()
+    if not rows:
+        return
+    allowed = CHILD_ROLES_BY_PARENT.get(new_role, set())
+    if any((child_role or "") not in allowed for _cid, child_role in rows):
+        if new_role == "employee":
+            raise HTTPException(status_code=400, detail="该账号名下仍有员工账号，不能降级为员工")
+        raise HTTPException(
+            status_code=400,
+            detail=f"该账号名下存在不兼容的下级角色，不能调整为 {new_role}",
+        )
+
+
+async def validate_user_parent(
+    db: AsyncSession,
+    user_id: str | None,
+    role_type: str,
+    parent_id: str | None,
+    old_role: str | None = None,
+    old_parent_id: str | None = None,
+) -> str | None:
+    """校验「角色 + 上级」是否符合层级约束，返回规范化后的 parent_id。
+
+    - 角色必须在枚举内；
+    - superadmin 不允许有上级；
+    - employee 必须有上级且上级为 admin；
+    - 其他角色上级可为空（兼容历史顶层数据），非空时必须在 ALLOWED_PARENT_ROLES 内；
+    - 禁止上级指向自己或形成环；
+    - 兼容升级遗留：admin 升级为 operateadmin 后其名下原员工仍挂在 operateadmin 下，
+      员工未变更上级时允许保留该历史关系。
+    """
+    if role_type not in ROLE_LEVEL:
+        raise HTTPException(status_code=400, detail="非法角色类型")
+    if parent_id == "":
+        parent_id = None
+    if parent_id and user_id and parent_id == user_id:
+        raise HTTPException(status_code=400, detail="上级不能是用户本人")
+    if role_type == "superadmin":
+        if parent_id:
+            raise HTTPException(status_code=400, detail="超级管理员不能设置上级")
+        return None
+    if not parent_id:
+        if role_type == "employee":
+            raise HTTPException(status_code=400, detail="员工账号必须指定所属管理员")
+        return None
+
+    from ..models.user import SysUser
+
+    result = await db.execute(
+        select(SysUser.role_type, SysUser.parent_id).where(SysUser.id == parent_id)
+    )
+    row = result.first()
+    if not row:
+        raise HTTPException(status_code=400, detail="上级账号不存在")
+    parent_role = row[0] or ""
+    if parent_role not in ALLOWED_PARENT_ROLES.get(role_type, set()):
+        # 升级遗留兼容：员工仍挂在已从 admin 升为 operateadmin 的原上级下
+        if (
+            role_type == "employee"
+            and parent_role == "operateadmin"
+            and old_role == "employee"
+            and old_parent_id == parent_id
+        ):
+            pass
+        elif role_type == "employee":
+            raise HTTPException(status_code=400, detail="员工账号只能挂在管理员账号下")
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"上级角色不合法：{role_type} 不能挂在 {parent_role} 下",
+            )
+
+    # 防环：沿上级链向上检查
+    visited = {user_id} if user_id else set()
+    cur = parent_id
+    while cur and cur not in visited:
+        if user_id and cur == user_id:
+            raise HTTPException(status_code=400, detail="上级关系不能形成环")
+        visited.add(cur)
+        r = await db.execute(select(SysUser.parent_id).where(SysUser.id == cur))
+        rr = r.first()
+        cur = rr[0] if rr else None
+    return parent_id
+
+
+async def check_in_my_chain(db: AsyncSession, operator: dict, target_user_id: str) -> None:
+    """权限检查（保留上下级链，但按角色层级限制，不存在无限树）。
+
+    - superadmin：可操作所有账号；
+    - 其他角色：只能操作自己下级链上的账号，且目标角色必须低于自己；
+    - employee 无下级，只能操作自己（自助场景）。
+    """
+    from ..models.user import SysUser
     operator_id = operator.get("sub", "")
     if not operator_id:
         raise HTTPException(status_code=403, detail="无法识别操作者身份")
     if operator_id == target_user_id:
         return
-    current_id = target_user_id
-    visited = set()
-    while current_id and current_id not in visited:
-        visited.add(current_id)
-        r = await db.execute(select(SysUser.parent_id).where(SysUser.id == current_id))
-        row = r.first()
-        parent = row[0] if row else None
-        if parent == operator_id:
+    operator_role = await get_db_role(db, operator_id)
+    if operator_role == "superadmin":
+        return
+    if operator_role == "employee":
+        raise HTTPException(status_code=403, detail="无权操作其他用户")
+    result = await db.execute(
+        select(SysUser.role_type, SysUser.parent_id).where(SysUser.id == target_user_id)
+    )
+    row = result.first()
+    if not row:
+        raise HTTPException(status_code=404, detail="目标用户不存在")
+    target_role, parent_id = row[0] or "", row[1]
+    if ROLE_LEVEL.get(target_role, 0) >= ROLE_LEVEL.get(operator_role, 0):
+        raise HTTPException(status_code=403, detail="无权操作同级或更高级别的账号")
+    visited = {target_user_id}
+    cur = parent_id
+    while cur and cur not in visited:
+        if cur == operator_id:
             return
-        current_id = parent
+        visited.add(cur)
+        r = await db.execute(select(SysUser.parent_id).where(SysUser.id == cur))
+        rr = r.first()
+        cur = rr[0] if rr else None
     raise HTTPException(status_code=403, detail="该用户不在您名下，无权操作")

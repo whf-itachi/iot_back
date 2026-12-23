@@ -14,7 +14,7 @@ from ..services.excel_service import (
     build_flatness_single_excel,
     safe_filename,
 )
-from ..utils.security import require_auth
+from ..utils.security import require_auth, get_db_role
 from ..utils.logger import logger
 
 router = APIRouter(tags=["IoT数据"])
@@ -26,15 +26,15 @@ async def _get_allowed_device_ids(
     """获取当前用户可访问的设备ID集合。
 
     返回 None 表示「无设备范围限制」（超管）：查询 SQL 不应追加 device_id 过滤，
-    以避免对全量设备拼出巨型 IN 列表。非超管返回其名下（含下级）设备ID集合；
-    若无可访问设备则返回空集 set()（语义：无可用数据）。
+    以避免对全量设备拼出巨型 IN 列表。非超管返回其可见设备集合（管理员=自己+名下员工，
+    员工=自己）；若无可访问设备则返回空集 set()（语义：无可用数据）。
     """
-    if current_user.get("role") == "superadmin":
+    if await get_db_role(db, current_user.get("sub", "")) == "superadmin":
         return None
-    username = current_user.get("username", "")
-    if not username:
+    operator_id = current_user.get("sub", "")
+    if not operator_id:
         return set()
-    return set(await device_service.get_my_device_ids(db, username))
+    return set(await device_service.get_my_device_ids(db, user_id=operator_id))
 
 
 def _filter_by_devices(

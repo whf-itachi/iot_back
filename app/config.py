@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     # Webhook（可选，允许为空）
     webhook_token: str = ""
 
+    # 员工账号限制：每个管理员名下最多可创建的员工账号数（默认 5）
+    max_employees_per_admin: int = 5
+
     # 服务
     host: str = "0.0.0.0"
     port: int = 8080

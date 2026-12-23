@@ -70,8 +70,10 @@ async def change_password(
         password_changed = True
 
     username_changed = False
-    # 修改账号名：已登录即可，无需原密码
+    # 修改账号名：已登录即可，无需原密码；未登录（无 Token）时必须校验原密码，防止任意改名
     if new_username and new_username != user.username:
+        if not user_id and (not old_password or not verify_password(old_password, user.password)):
+            raise ValueError("修改账号名需验证原密码")
         dup = await db.execute(
             select(SysUser).where(SysUser.username == new_username, SysUser.id != user.id)
         )

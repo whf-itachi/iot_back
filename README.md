@@ -105,6 +105,9 @@ REFRESH_TOKEN_EXPIRE_DAYS=1
 # Webhook 鉴权 Token（留空则不校验推送请求）
 WEBHOOK_TOKEN=
 
+# 员工账号上限：每个管理员名下最多可创建的员工账号数（默认 5）
+MAX_EMPLOYEES_PER_ADMIN=5
+
 # JetLinks 配置
 JETLINKS_BASE_URL=http://your-jetlinks-server:8848
 JETLINKS_USERNAME=admin
@@ -130,7 +133,7 @@ PORT=8080
 
 | 表名 | 说明 |
 | --- | --- |
-| `sys_user` | 用户：账号、bcrypt 密码、角色（`superadmin` / `admin` / `employee`）、上级 `parent_id`、租户 `tenant_id`、状态 |
+| `sys_user` | 用户：账号、bcrypt 密码、角色（`superadmin` / `operateadmin` / `admin` / `employee`）、所属管理员 `parent_id`（仅员工有值）、租户 `tenant_id`、状态 |
 | `sys_tenant` | 租户 |
 | `sys_operation_log` | 操作审计日志（账号、操作类型、详情、IP、时间） |
 | `iot_device` | 从 JetLinks 同步的设备（名称、产品、状态、租户归属等） |
@@ -156,11 +159,23 @@ JetLinks 推送地址位于 `/webhook/event/*`；当 `.env` 设置了 `WEBHOOK_T
 
 ## 权限与数据隔离
 
-- 角色层级：`superadmin`（可操作所有用户/设备/租户）→ `admin` → `employee`，上下级通过 `sys_user.parent_id` 表达。
-- `require_auth` 要求登录；`require_admin` 仅允许 `admin` / `superadmin`；`check_in_my_chain` 沿 `parent_id` 向上校验目标用户是否在当前操作者名下（超管例外）。
-- 可见设备集合由 `device_service.get_my_device_ids` 统一计算：超管可见全部设备；普通用户/管理员可见自己绑定的设备，并递归包含所有下级用户绑定的设备。
-- 所有 `/iot/*` 查询、统计、告警与报表都会将可见设备集合下推到 SQL 过滤（并在 Python 侧兜底），详情接口按主键查回后仍会再次校验，防止越权。
-- 设备列表按租户隔离：非超管用户若归属了租户，则只看到该租户下的设备；管理员可将设备分配给租户（取消分配即 `tenantId` 为空/0 时会清空该设备的全部用户绑定），并可绑定/解绑用户（绑定会沿用户链向上级联写入绑定关系，解绑会级联清理所有下级用户）。写操作都会记录到 `sys_operation_log`。
+- 角色体系（共 4 级，创建账号时必须指定角色）：
+  - `superadmin` 超级管理员：最高权限，可创建/管理所有角色账号、租户、设备与数据；
+  - `operateadmin` 实施管理员：驻场实施人员账号，权限等同管理员并额外可创建/管理 `admin` 账号（不可创建 `superadmin` / `operateadmin`）；
+  - `admin` 管理员：客户管理账号，仅可创建/修改自己名下的 `employee`（员工）账号及绑定设备；
+  - `employee` 员工：仅可查看加工/平面度/告警等数据，无用户管理权限。
+- 保留上下级链（`sys_user.parent_id`），但按角色严格限制从属关系：`superadmin` 无上级；`operateadmin` 只能挂在 `operateadmin` / `superadmin` 下；`admin` 可挂在非员工账号下（`admin` / `operateadmin` / `superadmin`）；`employee` 只能挂在 `admin` 下（员工下不能再挂人）。存量数据无需压平或清空 `parent_id`。
+- 账号角色修改同样校验从属关系：修改后的角色与上级不匹配、或名下有员工/不兼容下级的账号被降级（例如有员工的管理员降为员工）都会被拒绝。
+- 员工账号上限：每个管理员（`admin`）名下最多 `MAX_EMPLOYEES_PER_ADMIN`（默认 5）个员工账号，创建或调整为员工时超限会返回限制提示。
+- 用户管理可见范围：`GET /sys/user/list` 对 `superadmin` 返回全部账号；`operateadmin` / `admin` 仅返回本人及其下级链上的账号（`get_subtree_ids` 递归收集）；`employee` 仅返回本人。扩展信息列表 `/iot/admin/device/user/extension/all` 采用同样的可见范围过滤。
+- 角色调整（含员工升级为管理员）仅 `superadmin` / `operateadmin` 可操作；`superadmin` 可授予全部角色，`operateadmin` 只能授予 `admin` / `employee`；不能修改自己的角色。
+- `require_auth` 要求登录；`require_admin` 允许 `admin` / `operateadmin` / `superadmin`（以数据库当前角色为准）；`check_in_my_chain` 沿 `parent_id` 链校验：超管可操作所有账号，其他角色只能操作自己下级链上且角色低于自己的账号，员工只能操作自己。
+- 可见设备集合由 `device_service.get_my_device_ids` 统一计算（身份以 Token 的 `sub` 为准，忽略 query 中的 `username`）：超管可见全部设备；其他角色可见自己及所有下级用户绑定的设备（沿链递归，因角色严格分级天然有界）。
+- 该设备集合已统一用于所有 `/iot/*` 查询、统计、告警与报表，以及设备管理接口：`GET /device/list`、`/withBladeData`、`/device/{device_id}`、`/myDeviceIds`、`GET /userDeviceIds/{user_id}`（另加 `check_in_my_chain`）、`GET /allBindings`、`POST /bindUser`、`/unbindUser`；非超管无法通过参数伪造或直接请求访问范围外设备。所有接口均在 SQL 层过滤（Python 侧兜底），详情接口按主键查回后仍会再次校验。
+- 租户可见范围：`GET /sys/tenant/list` 对 `superadmin` 返回全部租户；`operateadmin` / `admin` / `employee` 仅返回自己所属的租户（`tenant_id` 为空时返回空列表）。租户新增/编辑/删除、设备分配租户（`PUT /iot/admin/device/assign/{device_id}`）及设备同步（`/syncAll`、`/sync`、`/syncProducts`）仅 `superadmin` 可调用。
+- 用户租户分配：`POST /sys/user/add` 中非超管只能使用自己所属租户（传入其他租户返回 403，未传时自动取操作者所属租户）；`POST /iot/admin/device/user/assignTenant` 同样限制非超管只能分配自己所属的租户。前端用户管理里 `admin` 不展示租户选择，`operateadmin` 只显示自己所属租户。
+- 设备绑定/解绑：非超管只能在自身可见设备集合内操作；绑定沿上级链向上同步绑定（最多到超管），解绑递归清理所有下级用户的绑定。写操作都会记录到 `sys_operation_log`。
+- 修改账号名：已登录用户可直接修改；未携带有效 Token 的请求必须同时校验原密码，防止未认证改名。
 
 ## API 一览
 
@@ -170,9 +185,9 @@ JetLinks 推送地址位于 `/webhook/event/*`；当 `.env` 设置了 `WEBHOOK_T
 | --- | --- | --- |
 | 根路径 | `/` | `GET /` 服务状态 |
 | 认证 | `/sys` | `POST /sys/login`、`POST /sys/token/refresh`、`PUT /sys/user/changePassword` |
-| 用户管理 | `/sys/user` | `GET /sys/user/list`、`POST /add`、`PUT /edit`（重置密码）、`DELETE /delete` |
+| 用户管理 | `/sys/user` | `GET /sys/user/list`（按角色过滤可见范围）、`POST /add`（创建时指定 `roleType`）、`PUT /edit`（姓名/重置密码）、`DELETE /delete` |
 | 租户管理 | `/sys/tenant` | `GET /list`、`POST /add`、`PUT /edit`、`DELETE /delete` |
-| 设备管理 | `/iot/admin/device` | `POST /syncAll`、`/sync`、`/syncProducts`；`GET /list`、`/withBladeData`、`/myDeviceIds`、`/userDeviceIds/{user_id}`、`/{device_id}`、`/allBindings`、`/user/extension/all`、`/user/extension/{user_id}`；`POST /bindUser`、`/unbindUser`、`/cleanUserBindings/{user_id}`、`/user/assignTenant`、`/user/extension`、`/user/extension/delete/{user_id}`；`PUT /assign/{device_id}`（设备分配租户） |
+| 设备管理 | `/iot/admin/device` | `POST /syncAll`、`/sync`、`/syncProducts`；`GET /list`、`/withBladeData`、`/myDeviceIds`、`/userDeviceIds/{user_id}`、`/{device_id}`、`/allBindings`、`/user/extension/all`、`/user/extension/{user_id}`；`POST /bindUser`、`/unbindUser`、`/cleanUserBindings/{user_id}`、`/user/assignTenant`、`/user/extension`（调整角色/所属管理员）；`PUT /assign/{device_id}`（设备分配租户） |
 | IoT 数据 | `/iot` | `GET /process-log/blades`、`/process-log/detail/{log_id}`、`/flatness/blades`、`/flatness/detail/{flatness_id}`；`GET /process-log/download`、`/flatness/download`；`POST /process-log/batch-download`、`/flatness/batch-download` |
 | 统计与告警 | `/iot` | `GET /statistics/flatness`、`/statistics/device-detail`、`/statistics/device-names`、`/alarms` |
 | 报表中心 | `/iot/reports` | `GET /processing`、`/oee`、`/model`、`/alarm-top` 及各自 `/excel`；`GET /all/excel` 四合一工作簿。OEE 支持 `plannedHours`、`idealCycle` 参数，告警 Top 支持 `top` 参数；时间范围 `startTime` / `endTime`，筛选 `product` / `deviceName` |

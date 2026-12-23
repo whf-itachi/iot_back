@@ -1,10 +1,13 @@
 """设备管理路由 — /api/iot/admin/device/*"""
-from fastapi import APIRouter, Depends, Query, Body, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Body, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from ..database import get_db
 from ..schemas.response import Result
-from ..utils.security import require_auth, require_admin, check_in_my_chain
+from ..utils.security import (
+    require_auth, require_admin, check_in_my_chain,
+    ensure_can_grant_role, get_db_role, validate_user_parent,
+)
 from ..utils.ip import get_client_ip
 from ..services import device_service, operation_log_service
 from ..models.user import SysUser
@@ -41,6 +44,20 @@ async def _tenant_label(db: AsyncSession, tenant_id: int) -> str:
     return f"「{t.name}」" if t else f"ID:{tenant_id}"
 
 
+async def _device_scope(db: AsyncSession, current_user: dict) -> set[str] | None:
+    """当前用户可访问/可管理的设备ID范围。
+
+    - superadmin 返回 None（无限制）；
+    - 其他角色返回本人及所有下级用户绑定的设备集合（统一与 /iot 数据接口一致），
+      用于列表、详情、绑定/解绑等设备接口的权限校验。
+    """
+    operator_id = current_user.get("sub", "")
+    role = await get_db_role(db, operator_id)
+    if role == "superadmin":
+        return None
+    return await device_service.get_my_device_ids(db, user_id=operator_id)
+
+
 # ==================== 同步 ====================
 
 @router.post("/iot/admin/device/syncAll")
@@ -50,8 +67,12 @@ async def sync_all(
 ):
     import traceback, sys
     try:
+        if await get_db_role(db, _admin.get("sub", "")) != "superadmin":
+            raise HTTPException(status_code=403, detail="仅超级管理员可同步设备")
         count = await device_service.sync_from_jetlinks(db)
         return Result.ok(f"同步完成：设备 {count} 台", "同步成功")
+    except HTTPException:
+        raise
     except Exception as e:
         traceback.print_exc(file=sys.stderr)
         return Result.error(f"{type(e).__name__}: {e}" if str(e) else f"{type(e).__name__}（无异常信息，请查看服务端控制台）")
@@ -63,20 +84,29 @@ async def sync_devices(
     _admin: dict = Depends(require_admin),
 ):
     try:
+        if await get_db_role(db, _admin.get("sub", "")) != "superadmin":
+            raise HTTPException(status_code=403, detail="仅超级管理员可同步设备")
         count = await device_service.sync_from_jetlinks(db)
         return Result.ok(f"成功同步 {count} 台设备")
+    except HTTPException:
+        raise
     except Exception as e:
         return Result.error(str(e))
 
 
 @router.post("/iot/admin/device/syncProducts")
 async def sync_products(
+    db: AsyncSession = Depends(get_db),
     _admin: dict = Depends(require_admin),
 ):
     from ..services.jetlinks_service import jetlinks
     try:
+        if await get_db_role(db, _admin.get("sub", "")) != "superadmin":
+            raise HTTPException(status_code=403, detail="仅超级管理员可同步产品")
         products = await jetlinks.sync_products()
         return Result.ok(f"成功同步 {len(products)} 个产品")
+    except HTTPException:
+        raise
     except Exception as e:
         return Result.error(str(e))
 
@@ -94,7 +124,10 @@ async def device_with_blade_data(
         tenant_id: int | None = None
         if current_user and current_user.get("username"):
             tenant_id = await device_service.get_user_tenant_id(db, current_user["username"])
-        data = await device_service.get_devices_with_blade_data(db, dataType, tenant_id)
+        scope = await _device_scope(db, current_user)
+        data = await device_service.get_devices_with_blade_data(
+            db, dataType, tenant_id, allowed_ids=scope
+        )
         return Result.ok(data, "查询成功")
     except Exception as e:
         return Result.error(str(e))
@@ -114,9 +147,10 @@ async def device_list(
         tenant_id: int | None = None
         if current_user and current_user.get("username"):
             tenant_id = await device_service.get_user_tenant_id(db, current_user["username"])
+        scope = await _device_scope(db, current_user)
 
         data = await device_service.get_device_list(
-            db, pageNo, pageSize, stateValue, name, tenant_id
+            db, pageNo, pageSize, stateValue, name, tenant_id, allowed_ids=scope
         )
         return Result.ok(data, "查询成功")
     except Exception as e:
@@ -130,10 +164,13 @@ async def my_device_ids(
     username: str = Query(None, alias="username"),
     targetUsername: str = Query(None, alias="targetUsername"),
     db: AsyncSession = Depends(get_db),
-    _auth: dict = Depends(require_auth),
+    current_user: dict = Depends(require_auth),
 ):
+    """获取当前用户可访问的设备ID池（身份以 Token 为准，忽略请求中的 username）"""
     try:
-        ids = await device_service.get_my_device_ids(db, username or "", targetUsername)
+        ids = await device_service.get_my_device_ids(
+            db, target_username=targetUsername, user_id=current_user.get("sub", "")
+        )
         return Result.ok(list(ids))
     except Exception as e:
         return Result.error(str(e))
@@ -143,11 +180,14 @@ async def my_device_ids(
 async def user_device_ids(
     user_id: str,
     db: AsyncSession = Depends(get_db),
-    _admin: dict = Depends(require_admin),
+    current_user: dict = Depends(require_admin),
 ):
     try:
+        await check_in_my_chain(db, current_user, user_id)
         ids = await device_service.get_user_device_ids(db, user_id)
         return Result.ok(ids)
+    except HTTPException:
+        raise
     except Exception as e:
         return Result.error(str(e))
 
@@ -158,7 +198,11 @@ async def all_bindings(
     _admin: dict = Depends(require_admin),
 ):
     try:
-        data = await device_service.get_all_bindings(db)
+        operator_id = _admin.get("sub", "")
+        operator_role = await get_db_role(db, operator_id)
+        data = await device_service.get_all_bindings(
+            db, operator_id=operator_id, operator_role=operator_role
+        )
         return Result.ok(data)
     except Exception as e:
         return Result.error(str(e))
@@ -169,12 +213,15 @@ async def bind_user(
     request: Request,
     body: dict = Body(...),
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_auth),
+    current_user: dict = Depends(require_admin),
 ):
     try:
         device_id = body.get("deviceId")
         user_id = body.get("userId")
         await check_in_my_chain(db, current_user, user_id)
+        scope = await _device_scope(db, current_user)
+        if scope is not None and device_id not in scope:
+            raise HTTPException(status_code=403, detail="无权操作该设备")
         device_label = await _device_label(db, device_id)
         user_label = await _user_label(db, user_id)
         await device_service.bind_user(db, device_id, user_id)
@@ -184,6 +231,8 @@ async def bind_user(
             ip_address=get_client_ip(request),
         )
         return Result.ok(None, "绑定成功")
+    except HTTPException:
+        raise
     except ValueError as e:
         return Result.error(str(e))
 
@@ -193,12 +242,15 @@ async def unbind_user(
     request: Request,
     body: dict = Body(...),
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_auth),
+    current_user: dict = Depends(require_admin),
 ):
     try:
         device_id = body.get("deviceId")
         user_id = body.get("userId")
         await check_in_my_chain(db, current_user, user_id)
+        scope = await _device_scope(db, current_user)
+        if scope is not None and device_id not in scope:
+            raise HTTPException(status_code=403, detail="无权操作该设备")
         device_label = await _device_label(db, device_id)
         user_label = await _user_label(db, user_id)
         await device_service.unbind_user(db, device_id, user_id)
@@ -208,6 +260,8 @@ async def unbind_user(
             ip_address=get_client_ip(request),
         )
         return Result.ok(None, "解绑成功")
+    except HTTPException:
+        raise
     except Exception as e:
         return Result.error(str(e))
 
@@ -217,7 +271,7 @@ async def clean_bindings(
     user_id: str,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_auth),
+    current_user: dict = Depends(require_admin),
 ):
     try:
         await check_in_my_chain(db, current_user, user_id)
@@ -241,11 +295,28 @@ async def assign_user_tenant(
     request: Request,
     body: dict = Body(...),
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_auth),
+    current_user: dict = Depends(require_admin),
 ):
     try:
         username = body.get("username")
         tenant_id = body.get("tenantId")
+        if tenant_id in ("", None):
+            tenant_id = None
+        elif not isinstance(tenant_id, int):
+            try:
+                tenant_id = int(tenant_id)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="非法租户ID")
+        # 非超管只能给用户分配自己所属的租户
+        operator_id = current_user.get("sub", "")
+        operator_role = await get_db_role(db, operator_id)
+        if operator_role != "superadmin":
+            own_row = (await db.execute(
+                select(SysUser.tenant_id).where(SysUser.id == operator_id)
+            )).first()
+            own_tenant_id = own_row[0] if own_row else None
+            if tenant_id != own_tenant_id:
+                raise HTTPException(status_code=403, detail="只能选择您所属的租户")
         # 查目标用户 ID 做权限检查
         target_result = await db.execute(select(SysUser.id).where(SysUser.username == username))
         target_row = target_result.first()
@@ -279,7 +350,10 @@ async def all_extensions(
     _admin: dict = Depends(require_admin),
 ):
     try:
-        data = await device_service.get_all_extensions(db)
+        operator_role = await get_db_role(db, _admin.get("sub", ""))
+        data = await device_service.get_all_extensions(
+            db, operator_id=_admin.get("sub", ""), operator_role=operator_role
+        )
         return Result.ok(data)
     except Exception as e:
         return Result.error(str(e))
@@ -289,12 +363,19 @@ async def all_extensions(
 async def get_extension(
     user_id: str,
     db: AsyncSession = Depends(get_db),
-    _auth: dict = Depends(require_auth),
+    current_user: dict = Depends(require_auth),
 ):
-    """查询用户扩展信息（登录后加载角色时调用）"""
+    """查询用户扩展信息（仅本人或管理员查询自己链内账号）"""
     try:
+        if user_id != current_user.get("sub", ""):
+            operator_role = await get_db_role(db, current_user.get("sub", ""))
+            if operator_role not in ("admin", "operateadmin", "superadmin"):
+                raise HTTPException(status_code=403, detail="无权查看该用户信息")
+            await check_in_my_chain(db, current_user, user_id)
         data = await device_service.get_extension(db, user_id)
         return Result.ok(data)
+    except HTTPException:
+        raise
     except Exception as e:
         return Result.error(str(e))
 
@@ -306,26 +387,75 @@ async def save_extension(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_auth),
 ):
+    """调整用户角色 / 上级账号。
+
+    规则：
+    - 仅 superadmin / operateadmin 可调用（员工升级 admin 也只能由这两类角色操作）；
+    - superadmin 可授予全部角色，operateadmin 只能授予 admin / employee；
+    - 不能修改自己的角色；
+    - 保留上下级链：operateadmin 挂在 operateadmin / superadmin 下，admin 可挂在非员工账号下
+      （admin / operateadmin / superadmin），员工只能挂在 admin 下；superadmin 无上级；
+      非 superadmin 只能把用户挂到自己或自己链内账号下；角色调整需通过从属关系与下级兼容性校验。
+    """
     try:
         user_id = body.get("userId")
-        await check_in_my_chain(db, current_user, user_id)
-        role_type = body.get("roleType", "employee")
+        role_type = body.get("roleType")
         parent_id = body.get("parentId")
+        operator_id = current_user.get("sub", "")
 
-        # 检查是否真正发生变化
+        if not user_id or not role_type:
+            raise HTTPException(status_code=400, detail="缺少 userId 或 roleType")
+
+        operator_role = await ensure_can_grant_role(db, current_user, role_type)
+        if operator_role not in ("operateadmin", "superadmin"):
+            raise HTTPException(status_code=403, detail="仅超级管理员或实施管理员可调整用户角色")
+        await check_in_my_chain(db, current_user, user_id)
+        if user_id == operator_id:
+            raise HTTPException(status_code=403, detail="不能修改自己的角色")
+
         old = await device_service.get_extension(db, user_id)
         old_role = old.get("roleType") if old else None
-        old_parent = old.get("parent_id") if old else None
-        if old_role == role_type and old_parent == parent_id:
+        old_parent = old.get("parentId") if old else None
+
+        if role_type == "superadmin":
+            parent_id = None
+        elif role_type == "employee":
+            if parent_id == "":
+                parent_id = None
+            # 未传上级时保留原上级（仅当原上级是管理员时才有意义）
+            if parent_id is None:
+                parent_id = old_parent
+            if not parent_id:
+                raise HTTPException(status_code=400, detail="员工账号必须指定所属管理员")
+            if parent_id == user_id:
+                raise HTTPException(status_code=400, detail="所属管理员不能是用户本人")
+        else:
+            # 非员工保留上级关系，不强制清空
+            if "parentId" in body:
+                parent_id = parent_id or None
+            else:
+                parent_id = old_parent
+            if not parent_id:
+                # 未指定上级时，默认挂到当前操作者名下（超管创建可无上级）
+                parent_id = operator_id if operator_role != "superadmin" else None
+
+        parent_id = await validate_user_parent(
+            db, user_id, role_type, parent_id,
+            old_role=old_role, old_parent_id=old_parent,
+        )
+        if parent_id and operator_role != "superadmin":
+            await check_in_my_chain(db, current_user, parent_id)
+
+        if old_role == role_type and (old_parent or None) == (parent_id or None):
             return Result.ok("未变化，无需更新")
 
         user_label = await _user_label(db, user_id)
-        await device_service.save_extension(db, body)
+        await device_service.save_extension(db, {**body, "roleType": role_type, "parentId": parent_id})
 
         changes = []
         if old_role != role_type:
             changes.append(f"角色：{old_role or '无'} → {role_type}")
-        if old_parent != parent_id:
+        if (old_parent or None) != (parent_id or None):
             old_parent_label = await _user_label(db, old_parent) if old_parent else "无"
             new_parent_label = await _user_label(db, parent_id) if parent_id else "无"
             changes.append(f"上级：{old_parent_label} → {new_parent_label}")
@@ -336,31 +466,10 @@ async def save_extension(
             ip_address=get_client_ip(request),
         )
         return Result.ok("ok")
-    except Exception as e:
+    except HTTPException:
+        raise
+    except ValueError as e:
         return Result.error(str(e))
-
-
-@router.post("/iot/admin/device/user/extension/delete/{user_id}")
-async def delete_extension(
-    user_id: str,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_auth),
-):
-    try:
-        await check_in_my_chain(db, current_user, user_id)
-        old = await device_service.get_extension(db, user_id)
-        if old and old.get("roleType") == "employee" and not old.get("parent_id"):
-            return Result.ok("已是默认状态，无需重置")
-
-        user_label = await _user_label(db, user_id)
-        await device_service.delete_extension(db, user_id)
-        await operation_log_service.create_log(
-            db, account=current_user.get("username", ""), operation_type="删除用户扩展信息",
-            detail=f"重置了用户 {user_label} 的角色和层级",
-            ip_address=get_client_ip(request),
-        )
-        return Result.ok("ok")
     except Exception as e:
         return Result.error(str(e))
 
@@ -371,13 +480,18 @@ async def delete_extension(
 async def device_detail(
     device_id: str,
     db: AsyncSession = Depends(get_db),
-    _auth: dict = Depends(require_auth),
+    current_user: dict = Depends(require_auth),
 ):
     try:
+        scope = await _device_scope(db, current_user)
+        if scope is not None and device_id not in scope:
+            raise HTTPException(status_code=403, detail="无权查看该设备")
         data = await device_service.get_device_by_id(db, device_id)
         if data:
             return Result.ok(data)
         return Result.error("设备不存在")
+    except HTTPException:
+        raise
     except Exception as e:
         return Result.error(str(e))
 
@@ -391,6 +505,8 @@ async def assign_to_tenant(
     _admin: dict = Depends(require_admin),
 ):
     try:
+        if await get_db_role(db, _admin.get("sub", "")) != "superadmin":
+            raise HTTPException(status_code=403, detail="仅超级管理员可分配设备租户")
         tenant_id = body.get("tenantId")
         # 检查是否真正发生变化
         old = await device_service.get_device_by_id(db, device_id)
@@ -412,5 +528,7 @@ async def assign_to_tenant(
             detail=detail, ip_address=get_client_ip(request),
         )
         return Result.ok(None, "分配成功" if ok else "设备不存在")
+    except HTTPException:
+        raise
     except Exception as e:
         return Result.error(str(e))

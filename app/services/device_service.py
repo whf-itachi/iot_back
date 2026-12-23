@@ -1,6 +1,7 @@
 """设备管理服务 — 重构版：sys_user 合并了 extension + tenant"""
 import uuid
 import datetime
+from fastapi import HTTPException
 from sqlalchemy import select, delete, distinct, func, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..models.device import IotDevice
@@ -80,9 +81,18 @@ async def get_device_list(
     state_value: str | None = None,
     name: str | None = None,
     tenant_id: int | None = None,
+    allowed_ids: set[str] | None = None,
 ) -> dict:
-    """分页查询设备（支持过滤 + 租户隔离）"""
+    """分页查询设备（支持过滤 + 租户隔离 + 设备范围过滤）
+
+    allowed_ids 为 None 表示不限制（超管）；非 None 时仅返回集合内设备
+    （与 iot 数据接口使用同一「本人及下级绑定设备」范围，防止接口直接越权）。
+    """
+    if allowed_ids is not None and not allowed_ids:
+        return {"records": [], "total": 0}
     stmt = select(IotDevice)
+    if allowed_ids is not None:
+        stmt = stmt.where(IotDevice.id.in_(allowed_ids))
     if state_value:
         stmt = stmt.where(IotDevice.state_value == state_value)
     if name:
@@ -184,16 +194,21 @@ async def sync_from_jetlinks(db: AsyncSession) -> int:
 # ==================== 设备-用户绑定 ====================
 
 async def get_my_device_ids(
-    db: AsyncSession, username: str, target_username: str | None = None
+    db: AsyncSession,
+    username: str | None = None,
+    target_username: str | None = None,
+    user_id: str | None = None,
 ) -> set[str]:
-    """获取操作者可分配的设备ID池
+    """获取操作者可访问/可管理的设备ID池
 
-    - 超管 + 目标用户 → 目标用户租户的全部设备
-    - 超管 + 无目标 → 全部设备
-    - 非超管 → 层级继承（递归向下）
+    - 优先用 user_id（来自登录 Token，避免请求参数伪造身份），兼容 username 调用；
+    - 超管 + 目标用户 → 目标用户租户的全部设备；
+    - 超管 + 无目标 → 全部设备；
+    - 非超管 → 层级继承（递归向下，即本人及所有下级绑定的设备）。
     """
     from .user_service import find_user_id_by_username
-    user_id = await find_user_id_by_username(db, username)
+    if not user_id:
+        user_id = await find_user_id_by_username(db, username or "")
     if not user_id:
         return set()
 
@@ -209,9 +224,32 @@ async def get_my_device_ids(
         result = await db.execute(select(IotDevice))
         return {d.id for d in result.scalars().all()}
 
+    # 按上下级链递归：可见自己及所有下级用户的绑定设备；员工无下级仅自己
     device_ids: set[str] = set()
-    await _add_devices_recursive(db, user_id, device_ids)
+    await _add_user_tree_devices(db, user_id, device_ids)
     return device_ids
+
+
+async def _add_user_tree_devices(db: AsyncSession, user_id: str, device_ids: set, visited: set | None = None):
+    """递归收集用户及其所有下级用户的绑定设备（链上角色严格递减，天然有界，仍做防环）"""
+    if visited is None:
+        visited = set()
+    if not user_id or user_id in visited:
+        return
+    visited.add(user_id)
+    await _add_user_devices(db, user_id, device_ids)
+    result = await db.execute(select(SysUser.id).where(SysUser.parent_id == user_id))
+    for (child_id,) in result.all():
+        await _add_user_tree_devices(db, child_id, device_ids, visited)
+
+
+async def _collect_descendant_ids(db: AsyncSession, user_id: str, result_set: set) -> None:
+    """递归收集所有下级用户ID"""
+    rows = await db.execute(select(SysUser.id).where(SysUser.parent_id == user_id))
+    for (child_id,) in rows.all():
+        if child_id and child_id not in result_set:
+            result_set.add(child_id)
+            await _collect_descendant_ids(db, child_id, result_set)
 
 
 async def _get_tenant_devices_for_user(db: AsyncSession, username: str) -> set[str]:
@@ -226,17 +264,12 @@ async def _get_tenant_devices_for_user(db: AsyncSession, username: str) -> set[s
     return {row[0] for row in result.all()}
 
 
-async def _add_devices_recursive(db: AsyncSession, user_id: str, device_ids: set):
+async def _add_user_devices(db: AsyncSession, user_id: str, device_ids: set):
     result = await db.execute(
-        select(IotDeviceUser).where(IotDeviceUser.user_id == user_id)
+        select(IotDeviceUser.device_id).where(IotDeviceUser.user_id == user_id)
     )
-    for du in result.scalars().all():
-        device_ids.add(du.device_id)
-    children = await db.execute(
-        select(SysUser).where(SysUser.parent_id == user_id)
-    )
-    for child in children.scalars().all():
-        await _add_devices_recursive(db, child.id, device_ids)
+    for (device_id,) in result.all():
+        device_ids.add(device_id)
 
 
 async def get_user_device_ids(db: AsyncSession, user_id: str) -> list[str]:
@@ -246,13 +279,36 @@ async def get_user_device_ids(db: AsyncSession, user_id: str) -> list[str]:
     return [row[0] for row in result.all()]
 
 
-async def get_all_bindings(db: AsyncSession) -> list[dict]:
-    result = await db.execute(select(IotDeviceUser))
+async def get_all_bindings(
+    db: AsyncSession,
+    operator_id: str | None = None,
+    operator_role: str | None = None,
+) -> list[dict]:
+    """获取设备-用户绑定列表（按操作者权限过滤：非超管仅本人及下级链用户）"""
+    from .user_service import get_subtree_ids
+
+    stmt = select(IotDeviceUser)
+    if operator_role == "superadmin":
+        pass
+    elif operator_role in ("operateadmin", "admin"):
+        if not operator_id:
+            return []
+        subtree = await get_subtree_ids(db, operator_id)
+        stmt = stmt.where(IotDeviceUser.user_id.in_(subtree))
+    elif operator_role == "employee":
+        stmt = stmt.where(IotDeviceUser.user_id == operator_id)
+    else:
+        return []
+    result = await db.execute(stmt)
     bindings = result.scalars().all()
+    binding_user_ids = {b.user_id for b in bindings if b.user_id}
     user_map = {}
-    users_result = await db.execute(select(SysUser))
-    for u in users_result.scalars().all():
-        user_map[u.id] = {"username": u.username, "realname": u.realname}
+    if binding_user_ids:
+        users_result = await db.execute(
+            select(SysUser).where(SysUser.id.in_(binding_user_ids))
+        )
+        for u in users_result.scalars().all():
+            user_map[u.id] = {"username": u.username, "realname": u.realname}
     return [
         {"device_id": b.device_id, "deviceId": b.device_id,
          "user_id": b.user_id, "userId": b.user_id,
@@ -263,55 +319,55 @@ async def get_all_bindings(db: AsyncSession) -> list[dict]:
     ]
 
 
+async def _ensure_binding(db: AsyncSession, device_id: str, user_id: str) -> None:
+    dup = await db.execute(
+        select(IotDeviceUser).where(
+            IotDeviceUser.device_id == device_id,
+            IotDeviceUser.user_id == user_id,
+        )
+    )
+    if not dup.scalar_one_or_none():
+        db.add(IotDeviceUser(
+            id=str(uuid.uuid4()).replace("-", "")[:32],
+            device_id=device_id, user_id=user_id,
+        ))
+
+
 async def bind_user(db: AsyncSession, device_id: str, user_id: str) -> None:
     device = await db.execute(select(IotDevice).where(IotDevice.id == device_id))
     if not device.scalar_one_or_none():
         raise ValueError("设备不存在")
 
-    current_uid = user_id
-    while current_uid:
-        u = await db.execute(select(SysUser).where(SysUser.id == current_uid))
-        user = u.scalar_one_or_none()
-        if user and user.role_type == "superadmin":
+    u = await db.execute(select(SysUser).where(SysUser.id == user_id))
+    user = u.scalar_one_or_none()
+    if not user:
+        raise ValueError("用户不存在")
+
+    # 绑定用户自身，并沿上级链向上同步绑定（最多到 superadmin，遇到已访问节点防环）
+    current_uid = user.id
+    visited: set[str] = set()
+    while current_uid and current_uid not in visited:
+        visited.add(current_uid)
+        u_res = await db.execute(select(SysUser).where(SysUser.id == current_uid))
+        cur = u_res.scalar_one_or_none()
+        if not cur:
             break
-        dup = await db.execute(
-            select(IotDeviceUser).where(
-                IotDeviceUser.device_id == device_id,
-                IotDeviceUser.user_id == current_uid,
-            )
-        )
-        if not dup.scalar_one_or_none():
-            db.add(IotDeviceUser(
-                id=str(uuid.uuid4()).replace("-", "")[:32],
-                device_id=device_id, user_id=current_uid,
-            ))
-        current_uid = user.parent_id if user else None
+        await _ensure_binding(db, device_id, cur.id)
+        if cur.role_type == "superadmin":
+            break
+        current_uid = cur.parent_id
     await db.commit()
 
 
 async def unbind_user(db: AsyncSession, device_id: str, user_id: str) -> None:
-    """解绑设备，并级联解绑所有下级用户"""
-    # 收集该用户及其所有下级用户ID
+    """解绑设备，并级联解绑该用户的所有下级"""
     user_ids_to_unbind = {user_id}
     await _collect_descendant_ids(db, user_id, user_ids_to_unbind)
 
-    # 级联解绑
     for uid in user_ids_to_unbind:
         await db.execute(delete(IotDeviceUser).where(
             IotDeviceUser.device_id == device_id, IotDeviceUser.user_id == uid))
     await db.commit()
-
-
-async def _collect_descendant_ids(db: AsyncSession, user_id: str, result_set: set) -> None:
-    """递归收集所有下级用户ID"""
-    children = await db.execute(
-        select(SysUser.id).where(SysUser.parent_id == user_id)
-    )
-    for row in children.all():
-        child_id = row[0]
-        if child_id and child_id not in result_set:
-            result_set.add(child_id)
-            await _collect_descendant_ids(db, child_id, result_set)
 
 
 async def clean_user_bindings(db: AsyncSession, user_id: str) -> int:
@@ -335,94 +391,100 @@ async def assign_user_tenant(db: AsyncSession, username: str, tenant_id: int) ->
         await db.commit()
 
 
-# ==================== 用户扩展（角色+层级） ====================
+# ==================== 用户扩展（角色+上下级链） ====================
 
 async def get_extension(db: AsyncSession, user_id: str) -> dict:
     result = await db.execute(select(SysUser).where(SysUser.id == user_id))
     user = result.scalar_one_or_none()
     if not user:
         return {"userId": user_id, "parentId": None, "roleType": "employee"}
-    role = user.role_type
-    if role != "superadmin":
-        children = await db.execute(select(SysUser.id).where(SysUser.parent_id == user_id))
-        if children.scalars().all():
-            role = "admin"
     return {
         "userId": user.id, "parentId": user.parent_id, "parent_id": user.parent_id,
-        "roleType": role, "tenantId": user.tenant_id,
+        "roleType": user.role_type, "tenantId": user.tenant_id,
     }
 
 
 async def save_extension(db: AsyncSession, data: dict) -> None:
-    """保存用户角色/层级（操作 sys_user 表）"""
+    """保存用户角色/上级账号（操作 sys_user 表）
+
+    保留上下级链并按角色严格约束：
+    - superadmin 无上级；
+    - operateadmin 只能挂在 operateadmin / superadmin 下；
+    - admin 可挂在非员工账号下（admin / operateadmin / superadmin）；
+    - employee 必须挂在 admin 名下（受每管理员员工数上限限制）。
+    调整角色时同时校验名下下级角色兼容性（名下有员工的账号不能降级为员工）。
+    """
+    from .user_service import check_employee_limit
+    from ..utils.security import validate_user_parent, validate_user_children
     user_id = data.get("userId")
+    role_type = data.get("roleType")
     parent_id = data.get("parentId")
-    role_type = data.get("roleType", "employee")
+
+    if role_type not in ("employee", "admin", "operateadmin", "superadmin"):
+        raise ValueError("非法角色类型")
 
     result = await db.execute(select(SysUser).where(SysUser.id == user_id))
     user = result.scalar_one_or_none()
     if not user:
-        return
+        raise ValueError("用户不存在")
 
-    # 无上级时默认挂到超管
-    if not parent_id and role_type != "superadmin":
-        sa_id = await get_superadmin_id(db)
-        if sa_id:
-            parent_id = sa_id
+    # 调整角色前校验名下下级角色是否兼容：
+    # 仅阻止降级/平级时的不兼容（如名下有员工的管理员降级为员工），升级（如 admin -> operateadmin）放行
+    try:
+        await validate_user_children(db, user_id, role_type, old_role=user.role_type)
+        parent_id = await validate_user_parent(
+            db, user_id, role_type, parent_id,
+            old_role=user.role_type, old_parent_id=user.parent_id,
+        )
+    except HTTPException as e:
+        raise ValueError(e.detail)
 
-    user.parent_id = parent_id if parent_id else user.parent_id
-    user.role_type = role_type
-
-    # 上级自动升级为 admin
-    if parent_id:
+    if role_type == "employee":
         p_result = await db.execute(select(SysUser).where(SysUser.id == parent_id))
         parent = p_result.scalar_one_or_none()
-        if parent and parent.role_type not in ("superadmin", "admin"):
-            parent.role_type = "admin"
-
-        # 用户的设备复制给上级
-        du_result = await db.execute(
-            select(IotDeviceUser).where(IotDeviceUser.user_id == user_id))
-        for du in du_result.scalars().all():
-            dup = await db.execute(select(IotDeviceUser).where(
-                IotDeviceUser.device_id == du.device_id,
-                IotDeviceUser.user_id == parent_id))
-            if not dup.scalar_one_or_none():
-                db.add(IotDeviceUser(
-                    id=str(uuid.uuid4()).replace("-", "")[:32],
-                    device_id=du.device_id, user_id=parent_id))
+        await check_employee_limit(db, parent_id, exclude_user_id=user_id)
+        user.parent_id = parent_id
+        user.role_type = "employee"
+        # 员工租户跟随所属管理员
+        user.tenant_id = parent.tenant_id if parent else user.tenant_id
+    else:
+        user.parent_id = parent_id
+        user.role_type = role_type
     await db.commit()
 
 
-async def get_all_extensions(db: AsyncSession) -> list[dict]:
-    """获取所有用户扩展信息（从 sys_user 读取）"""
-    result = await db.execute(select(SysUser))
-    users = result.scalars().all()
-    superadmin_id = await get_superadmin_id(db)
+async def get_all_extensions(
+    db: AsyncSession,
+    operator_id: str | None = None,
+    operator_role: str | None = None,
+) -> list[dict]:
+    """获取用户扩展信息（按操作者权限过滤：非超管仅本人及下级链）"""
+    from .user_service import get_subtree_ids
 
-    normalized = []
-    for u in users:
-        parent = u.parent_id
-        # 非超管且无上级 → 归一挂到超管下
-        if parent is None and u.role_type != "superadmin" and superadmin_id:
-            parent = superadmin_id
-        normalized.append({
+    stmt = select(SysUser)
+    if operator_role == "superadmin":
+        pass
+    elif operator_role in ("operateadmin", "admin"):
+        if not operator_id:
+            return []
+        subtree = await get_subtree_ids(db, operator_id)
+        stmt = stmt.where(SysUser.id.in_(subtree))
+    elif operator_role == "employee":
+        stmt = stmt.where(SysUser.id == operator_id)
+    else:
+        return []
+    result = await db.execute(stmt)
+    users = result.scalars().all()
+
+    return [
+        {
             "userId": u.id, "user_id": u.id,
-            "parentId": parent, "parent_id": parent,
+            "parentId": u.parent_id, "parent_id": u.parent_id,
             "roleType": u.role_type, "role_type": u.role_type,
             "username": u.username, "realname": u.realname or "",
-        })
-    return normalized
-
-
-async def delete_extension(db: AsyncSession, user_id: str) -> None:
-    """重置用户的角色和层级（不删用户，只清空角色字段）"""
-    result = await db.execute(select(SysUser).where(SysUser.id == user_id))
-    user = result.scalar_one_or_none()
-    if user:
-        user.role_type = "employee"
-        user.parent_id = None
-        await db.commit()
+        }
+        for u in users
+    ]
 
 
 # ==================== 叶片数据设备过滤 ====================
@@ -431,13 +493,17 @@ async def get_devices_with_blade_data(
     db: AsyncSession,
     data_type: str = "processLog",
     tenant_id: int | None = None,
+    allowed_ids: set[str] | None = None,
 ) -> list[dict]:
     """获取有叶片加工/平面度数据的设备列表
 
     Args:
         data_type: "processLog" 查询 iot_process_log, "flatness" 查询 iot_flatness_data
         tenant_id: 非 None 且非 0 时按租户过滤
+        allowed_ids: 非 None 时仅返回集合内设备（与用户可见设备范围一致）
     """
+    if allowed_ids is not None and not allowed_ids:
+        return []
     model = IotProcessLog if data_type == "processLog" else IotFlatnessData
 
     # 查询有数据的 device_id（去重）
@@ -446,6 +512,10 @@ async def get_devices_with_blade_data(
     valid_ids = {row[0] for row in result.all()}
     if not valid_ids:
         return []
+    if allowed_ids is not None:
+        valid_ids &= allowed_ids
+        if not valid_ids:
+            return []
 
     # 查询对应设备
     device_stmt = select(IotDevice).where(IotDevice.id.in_(valid_ids))
