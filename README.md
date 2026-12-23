@@ -126,7 +126,7 @@ PORT=8080
   - `refreshToken`（Refresh Token）：**1 天有效**，仅用于 `POST /sys/token/refresh`（请求头 `X-Refresh-Token`）换取新的 Access Token。
   - 登录会话最长 **24 小时**（`REFRESH_TOKEN_EXPIRE_DAYS=1`，从登录或修改个人资料重新签发 Token 时开始计时）：一天内 Access Token 过期会自动刷新、无需重新登录；超过 24 小时 Refresh Token 失效，前端跳转登录页重新输入密码。
 - **密码不过期**：系统不设密码有效期，不会强制用户定期修改密码。
-- **修改个人资料**：`PUT /sys/user/changePassword` 可单独或同时修改账号名与密码；改密码必须校验原密码，新密码需满足「长度 ≥ 5 且包含大写字母/小写字母/数字/特殊字符中至少 3 种」；改账号名无需原密码但需保持唯一。已登录用户修改成功后后端会重新签发 Token 返回前端。
+- **修改个人资料**：`PUT /sys/user/changePassword` **必须登录**，身份只取 Token 中的 `sub`（请求体不再接受用户名）；可单独或同时修改账号名与密码；改密码必须校验原密码，新密码需满足「长度 ≥ 5 且包含大写字母/小写字母/数字/特殊字符中至少 3 种」；改账号名无需原密码但需保持唯一。修改成功后后端会重新签发 Token 返回前端。
 - **默认管理员**：服务启动时 `ensure_admin_user` 自动兜底创建超管账号，账号名 `admin`，初始密码取自 `.env` 的 `JETLINKS_PASSWORD`；生产环境请首次登录后立即修改。`init_admin.py` 是开发辅助脚本，运行会把 `admin` 重置为超管且密码改为 `123`，请勿在生产环境随意执行。
 
 ## 数据库表
@@ -170,12 +170,13 @@ JetLinks 推送地址位于 `/webhook/event/*`；当 `.env` 设置了 `WEBHOOK_T
 - 用户管理可见范围：`GET /sys/user/list` 对 `superadmin` 返回全部账号；`operateadmin` / `admin` 仅返回本人及其下级链上的账号（`get_subtree_ids` 递归收集）；`employee` 仅返回本人。扩展信息列表 `/iot/admin/device/user/extension/all` 采用同样的可见范围过滤。
 - 角色调整（含员工升级为管理员）仅 `superadmin` / `operateadmin` 可操作；`superadmin` 可授予全部角色，`operateadmin` 只能授予 `admin` / `employee`；不能修改自己的角色。
 - `require_auth` 要求登录；`require_admin` 允许 `admin` / `operateadmin` / `superadmin`（以数据库当前角色为准）；`check_in_my_chain` 沿 `parent_id` 链校验：超管可操作所有账号，其他角色只能操作自己下级链上且角色低于自己的账号，员工只能操作自己。
-- 可见设备集合由 `device_service.get_my_device_ids` 统一计算（身份以 Token 的 `sub` 为准，忽略 query 中的 `username`）：超管可见全部设备；其他角色可见自己及所有下级用户绑定的设备（沿链递归，因角色严格分级天然有界）。
-- 该设备集合已统一用于所有 `/iot/*` 查询、统计、告警与报表，以及设备管理接口：`GET /device/list`、`/withBladeData`、`/device/{device_id}`、`/myDeviceIds`、`GET /userDeviceIds/{user_id}`（另加 `check_in_my_chain`）、`GET /allBindings`、`POST /bindUser`、`/unbindUser`；非超管无法通过参数伪造或直接请求访问范围外设备。所有接口均在 SQL 层过滤（Python 侧兜底），详情接口按主键查回后仍会再次校验。
+- 可见设备集合由 `device_service.get_my_device_ids` 统一计算（身份只认 Token 的 `sub`，不接受用户名参数）：超管可见全部设备；其他角色可见自己及所有下级用户绑定的设备（沿链递归，因角色严格分级天然有界）。
+- 该设备集合已统一由后端下推并用于所有 `/iot/*` 查询、统计、告警与报表，以及设备管理接口：`GET /device/list`、`/withBladeData`、`/device/{device_id}`、`/myDeviceIds`、`GET /userDeviceIds/{user_id}`（另加 `check_in_my_chain`）、`GET /allBindings`、`POST /bindUser`、`/unbindUser`；前端不再按设备ID二次过滤，非超管无法通过参数伪造或直接请求访问范围外设备。所有接口均在 SQL 层过滤（Python 侧兜底），详情接口按主键查回后仍会再次校验。
+- 用户编辑接口 `PUT /sys/user/edit` 仅允许管理员/上级重置下级账号，禁止操作自己（修改本人资料请走 `PUT /sys/user/changePassword`）。
 - 租户可见范围：`GET /sys/tenant/list` 对 `superadmin` 返回全部租户；`operateadmin` / `admin` / `employee` 仅返回自己所属的租户（`tenant_id` 为空时返回空列表）。租户新增/编辑/删除、设备分配租户（`PUT /iot/admin/device/assign/{device_id}`）及设备同步（`/syncAll`、`/sync`、`/syncProducts`）仅 `superadmin` 可调用。
 - 用户租户分配：`POST /sys/user/add` 中非超管只能使用自己所属租户（传入其他租户返回 403，未传时自动取操作者所属租户）；`POST /iot/admin/device/user/assignTenant` 同样限制非超管只能分配自己所属的租户。前端用户管理里 `admin` 不展示租户选择，`operateadmin` 只显示自己所属租户。
 - 设备绑定/解绑：非超管只能在自身可见设备集合内操作；绑定沿上级链向上同步绑定（最多到超管），解绑递归清理所有下级用户的绑定。写操作都会记录到 `sys_operation_log`。
-- 修改账号名：已登录用户可直接修改；未携带有效 Token 的请求必须同时校验原密码，防止未认证改名。
+- 修改账号名：必须登录，仅可修改 Token 对应账号自身的账号名。
 
 ## API 一览
 

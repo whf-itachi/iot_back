@@ -32,25 +32,21 @@ async def login(db: AsyncSession, username: str, password: str) -> dict:
 
 async def change_password(
     db: AsyncSession,
-    user_id: str | None = None,
-    username: str | None = None,
+    user_id: str,
     old_password: str | None = None,
     new_password: str | None = None,
     new_username: str | None = None,
 ) -> dict:
     """修改个人资料：可单独或同时修改密码与账号名。
 
-    - 修改密码：必须提供原密码并校验。
-    - 修改账号名：已登录（session）即可，无需原密码；账号名全局唯一。
+    - 仅操作 Token 对应账号，不支持按用户名匿名定位其他账号；
+    - 修改密码：必须提供原密码并校验；
+    - 修改账号名：已登录即可，无需原密码；账号名全局唯一。
     返回 dict: { "username_changed": bool, "password_changed": bool, "new_username": str }
     """
-    # 解析目标用户：已登录优先用 token 的 sub（账号名可能正在变更），否则用请求体 username
-    if user_id:
-        result = await db.execute(select(SysUser).where(SysUser.id == user_id))
-    elif username:
-        result = await db.execute(select(SysUser).where(SysUser.username == username))
-    else:
+    if not user_id:
         raise ValueError("缺少用户标识")
+    result = await db.execute(select(SysUser).where(SysUser.id == user_id))
     user = result.scalar_one_or_none()
     if not user:
         raise ValueError("用户不存在")
@@ -70,10 +66,8 @@ async def change_password(
         password_changed = True
 
     username_changed = False
-    # 修改账号名：已登录即可，无需原密码；未登录（无 Token）时必须校验原密码，防止任意改名
+    # 修改账号名：已登录（Token 身份）即可，无需原密码
     if new_username and new_username != user.username:
-        if not user_id and (not old_password or not verify_password(old_password, user.password)):
-            raise ValueError("修改账号名需验证原密码")
         dup = await db.execute(
             select(SysUser).where(SysUser.username == new_username, SysUser.id != user.id)
         )

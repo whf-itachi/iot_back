@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from ..database import get_db
 from ..schemas.response import Result
 from ..services import auth_service, operation_log_service
-from ..utils.security import get_current_user, decode_token, create_access_token, create_refresh_token, get_db_role
+from ..utils.security import require_auth, decode_token, create_access_token, create_refresh_token, get_db_role
 from ..utils.ip import get_client_ip
 from ..models.user import SysUser
 
@@ -19,7 +19,6 @@ class LoginRequest(BaseModel):
 
 
 class ChangePwdRequest(BaseModel):
-    username: str = ""       # 未登录场景兜底；已登录时可选，优先从 Token 取
     password: str | None = None    # 原密码：仅修改密码时提供
     newpassword: str | None = None # 新密码：仅修改密码时提供
     newusername: str | None = None  # 可选：同时修改账号名（姓名 realname 不允许在此修改）
@@ -73,19 +72,17 @@ async def change_password(
     req: ChangePwdRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(require_auth),
 ):
-    """修改个人资料：可单独或同时修改密码与账号名。
-    已登录用户从 Token 取身份（优先 sub）；未登录用户需提供用户名与对应原密码/账号名。"""
+    """修改个人资料：必须登录，身份只取 Token 中的 sub（忽略请求体中的任何用户标识）。
+    可单独或同时修改密码与账号名；改密码必须校验原密码。"""
     user_id = current_user.get("sub")
-    username = current_user.get("username") or req.username
-    if not user_id and not username:
+    if not user_id:
         return Result.error("缺少用户标识")
     try:
         change_result = await auth_service.change_password(
             db,
             user_id=user_id,
-            username=username,
             old_password=req.password,
             new_password=req.newpassword,
             new_username=req.newusername or None,
@@ -105,21 +102,19 @@ async def change_password(
             detail=detail,
             ip_address=get_client_ip(request),
         )
-        # 已登录用户：重新签发 Token 以保持会话一致（账号名变化时用户名同步更新）
-        result = None
-        if user_id:
-            role = await get_db_role(db, user_id) or "employee"
-            new_token = create_access_token(user_id, change_result["new_username"], role)
-            new_refresh = create_refresh_token(user_id)
-            result = {
-                "token": new_token,
-                "refreshToken": new_refresh,
-                "userInfo": {
-                    "id": user_id,
-                    "username": change_result["new_username"],
-                    "role": role,
-                },
-            }
+        # 重新签发 Token 以保持会话一致（账号名变化时用户名同步更新）
+        role = await get_db_role(db, user_id) or "employee"
+        new_token = create_access_token(user_id, change_result["new_username"], role)
+        new_refresh = create_refresh_token(user_id)
+        result = {
+            "token": new_token,
+            "refreshToken": new_refresh,
+            "userInfo": {
+                "id": user_id,
+                "username": change_result["new_username"],
+                "role": role,
+            },
+        }
         return Result.ok(result, "修改成功")
     except ValueError as e:
         return Result.error(str(e))

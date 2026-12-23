@@ -132,7 +132,10 @@ async def edit_user(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_admin),
 ):
-    """编辑用户基础信息：姓名、重置密码。角色调整走用户扩展接口。"""
+    """编辑用户基础信息：姓名、重置密码。角色调整走用户扩展接口。
+    仅管理员/上级可重置下级账号；修改本人资料请走 /sys/user/changePassword。"""
+    if id == current_user.get("sub", ""):
+        raise HTTPException(status_code=403, detail="不能通过用户编辑接口修改自己的账号，请使用个人资料修改")
     await check_in_my_chain(db, current_user, id)
 
     try:

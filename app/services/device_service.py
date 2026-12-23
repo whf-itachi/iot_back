@@ -193,22 +193,12 @@ async def sync_from_jetlinks(db: AsyncSession) -> int:
 
 # ==================== 设备-用户绑定 ====================
 
-async def get_my_device_ids(
-    db: AsyncSession,
-    username: str | None = None,
-    target_username: str | None = None,
-    user_id: str | None = None,
-) -> set[str]:
-    """获取操作者可访问/可管理的设备ID池
+async def get_my_device_ids(db: AsyncSession, user_id: str | None) -> set[str]:
+    """获取操作者可访问/可管理的设备ID池（身份只认调用方传入的 Token sub，不接受用户名参数）。
 
-    - 优先用 user_id（来自登录 Token，避免请求参数伪造身份），兼容 username 调用；
-    - 超管 + 目标用户 → 目标用户租户的全部设备；
-    - 超管 + 无目标 → 全部设备；
+    - 超管 → 全部设备；
     - 非超管 → 层级继承（递归向下，即本人及所有下级绑定的设备）。
     """
-    from .user_service import find_user_id_by_username
-    if not user_id:
-        user_id = await find_user_id_by_username(db, username or "")
     if not user_id:
         return set()
 
@@ -217,12 +207,9 @@ async def get_my_device_ids(
     if not operator:
         return set()
 
-    if operator.role_type == "superadmin" and target_username:
-        return await _get_tenant_devices_for_user(db, target_username)
-
     if operator.role_type == "superadmin":
-        result = await db.execute(select(IotDevice))
-        return {d.id for d in result.scalars().all()}
+        result = await db.execute(select(IotDevice.id))
+        return {row[0] for row in result.all()}
 
     # 按上下级链递归：可见自己及所有下级用户的绑定设备；员工无下级仅自己
     device_ids: set[str] = set()
@@ -250,18 +237,6 @@ async def _collect_descendant_ids(db: AsyncSession, user_id: str, result_set: se
         if child_id and child_id not in result_set:
             result_set.add(child_id)
             await _collect_descendant_ids(db, child_id, result_set)
-
-
-async def _get_tenant_devices_for_user(db: AsyncSession, username: str) -> set[str]:
-    from .user_service import find_user_id_by_username
-    user_id = await find_user_id_by_username(db, username)
-    if not user_id:
-        return set()
-    tid = await get_user_tenant_id(db, username)
-    if tid is None or tid == 0:
-        return set()
-    result = await db.execute(select(IotDevice.id).where(IotDevice.tenant_id == tid))
-    return {row[0] for row in result.all()}
 
 
 async def _add_user_devices(db: AsyncSession, user_id: str, device_ids: set):

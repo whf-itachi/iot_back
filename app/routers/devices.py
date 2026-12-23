@@ -13,6 +13,7 @@ from ..services import device_service, operation_log_service
 from ..models.user import SysUser
 from ..models.device import IotDevice
 from ..models.tenant import SysTenant
+from .iot import _get_allowed_device_ids
 
 router = APIRouter(tags=["设备管理"])
 
@@ -45,17 +46,9 @@ async def _tenant_label(db: AsyncSession, tenant_id: int) -> str:
 
 
 async def _device_scope(db: AsyncSession, current_user: dict) -> set[str] | None:
-    """当前用户可访问/可管理的设备ID范围。
-
-    - superadmin 返回 None（无限制）；
-    - 其他角色返回本人及所有下级用户绑定的设备集合（统一与 /iot 数据接口一致），
-      用于列表、详情、绑定/解绑等设备接口的权限校验。
-    """
-    operator_id = current_user.get("sub", "")
-    role = await get_db_role(db, operator_id)
-    if role == "superadmin":
-        return None
-    return await device_service.get_my_device_ids(db, user_id=operator_id)
+    """当前用户可访问/可管理的设备ID范围（复用 iot 路由的 _get_allowed_device_ids，
+    身份只取 Token sub：超管返回 None 表示不限制，其他角色仅本人及下级绑定设备）。"""
+    return await _get_allowed_device_ids(db, current_user)
 
 
 # ==================== 同步 ====================
@@ -161,15 +154,13 @@ async def device_list(
 
 @router.get("/iot/admin/device/myDeviceIds")
 async def my_device_ids(
-    username: str = Query(None, alias="username"),
-    targetUsername: str = Query(None, alias="targetUsername"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_auth),
 ):
-    """获取当前用户可访问的设备ID池（身份以 Token 为准，忽略请求中的 username）"""
+    """获取当前用户可访问的设备ID池（身份只取 Token 的 sub，不接受用户名/目标用户参数）"""
     try:
         ids = await device_service.get_my_device_ids(
-            db, target_username=targetUsername, user_id=current_user.get("sub", "")
+            db, user_id=current_user.get("sub", "")
         )
         return Result.ok(list(ids))
     except Exception as e:
