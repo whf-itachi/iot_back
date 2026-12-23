@@ -64,7 +64,7 @@ iot_back/
 ├── migrate_blade_notnull.py        # 存量库：清理 blade_id 为 NULL 的行并改为 NOT NULL（可选去重）
 ├── init_admin.py                   # 开发辅助脚本：创建 admin 或将其密码重置为 123
 ├── requirements.txt                # Python 依赖
-├── start.py                        # 开发启动入口（uvicorn，reload=True）
+├── start.py                        # 启动入口（uvicorn，reload=False，代码改动需手动重启）
 ├── README.md
 └── .env                            # 环境变量（敏感信息，不提交到 git）
 ```
@@ -233,7 +233,7 @@ python start.py
 
 ### 生产部署
 
-`start.py` 开启了 `reload=True`，仅适用于开发；生产建议使用多 worker 启动（不要带 reload）：
+`start.py` 固定 `reload=False`，`iot_back.sh` 直接启动即可用于生产；本地开发修改代码后手动重启进程。生产环境如需多进程，可改用多 worker 启动：
 
 ```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers 4
