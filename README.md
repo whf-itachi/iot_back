@@ -1,66 +1,72 @@
 # IoT Backend — 叶片加工监控平台后端
 
-基于 **FastAPI** 的 IoT 叶片加工监控系统后端，提供用户认证、设备管理、租户管理、JetLinks 对接等 API 服务。
+基于 **FastAPI** 的 IoT 叶片加工监控系统后端。设备产线接入 JetLinks 物联网平台，JetLinks 通过 Webhook 将加工日志、平面度测量、告警、设备状态实时推送到本服务并落库到 MySQL；前端页面查询、统计、报表和 Excel 导出均读取本地数据库。系统内置租户、用户层级与设备绑定的数据隔离体系。
 
 ## 技术栈
 
-| 技术          | 版本    | 用途                    |
-| ----------- | ----- | --------------------- |
-| FastAPI     | 0.115 | Web 框架                |
-| Uvicorn     | 0.34  | ASGI 服务器              |
-| SQLAlchemy  | 2.0   | ORM（异步模式）             |
-| aiomysql    | 0.2   | MySQL 异步驱动            |
-| Pydantic    | 2.10  | 数据校验 & 配置管理           |
-| python-jose | 3.3   | JWT 令牌处理              |
-| passlib     | 1.7   | 密码哈希                  |
-| httpx       | 0.28  | HTTP 客户端（对接 JetLinks） |
+| 技术 | 版本 | 用途 |
+| --- | --- | --- |
+| Python | 3.10+ | 运行时 |
+| FastAPI | 0.115.6 | Web 框架 |
+| Uvicorn | 0.34.0 | ASGI 服务器 |
+| SQLAlchemy | 2.0.36 | ORM（异步模式） |
+| aiomysql / PyMySQL | 0.2.0 / 1.2.0 | MySQL 异步驱动 / 底层驱动 |
+| Pydantic / pydantic-settings | 2.10.3 / 2.7.0 | 数据校验与 `.env` 配置加载 |
+| python-jose | 3.3.0 | JWT 令牌签发与校验 |
+| bcrypt | 5.0.0 | 密码哈希 |
+| httpx | 0.28.1 | 对接 JetLinks 的 HTTP 客户端 |
+| openpyxl | 3.1.5 | 生成 Excel（xlsx）导出 |
 
 ## 项目结构
 
 ```
 iot_back/
 ├── app/
-│   ├── main.py              # FastAPI 应用入口（CORS、路由注册、生命周期 create_all 建表）
-│   ├── config.py            # 配置管理（pydantic-settings，从 .env 读取）
-│   ├── database.py          # 数据库连接（SQLAlchemy 异步引擎 + session）
-│   ├── models/              # ORM 模型
-│   │   ├── user.py          #   用户 / 租户 / 设备模型
-│   │   ├── tenant.py        #   租户模型
-│   │   ├── device.py        #   设备模型（含本地 iot_device 表）
-│   │   ├── device_user.py   #   设备用户关联模型
-│   │   └── iot_event.py     #   IoT 事件模型（IotProcessLog / IotFlatnessData / IotAlarm / IotWebhookLog）
-│   ├── routers/             # API 路由
-│   │   ├── auth.py          #   认证路由（/sys/login、/sys/token/refresh、changePassword）
-│   │   ├── users.py         #   用户管理路由（/sys/user/*）
-│   │   ├── tenants.py       #   租户管理路由（/sys/tenant/*）
-│   │   ├── devices.py       #   设备管理路由（/iot/admin/device/*，含 syncAll 主动同步）
-│   │   ├── iot.py           #   IoT 数据路由（/iot/*：叶片/加工日志/平面度/统计/告警/下载；列表/详情分离、后端分页）
-│   │   ├── webhook.py       #   Webhook 接收路由（/webhook/event/*：process_log/flatness_data/alarm/device_state 推送 + 告警查询）
-│   │   ├── reports.py       #   报表中心路由（/iot/reports/*）
-│   │   └── operation_logs.py#   操作日志路由（/sys/operationLog/*）
-│   ├── schemas/             # Pydantic 请求/响应模型
-│   │   └── response.py      #   统一响应格式
-│   ├── services/            # 业务逻辑层
-│   │   ├── auth_service.py  #   认证服务（登录验证、JWT 生成、超管初始化）
-│   │   ├── user_service.py  #   用户服务
-│   │   ├── tenant_service.py#   租户服务
-│   │   ├── device_service.py#   设备服务（含 sync_from_jetlinks）
-│   │   ├── jetlinks_service.py#  JetLinks 对接服务（仅 sync_devices / sync_products）
-│   │   ├── webhook_service.py#  Webhook 落库与查询（叶片/平面度/告警聚合、分页）
-│   │   ├── report_service.py #   报表统计服务
-│   │   ├── operation_log_service.py# 操作日志服务
-│   │   └── excel_service.py #   Excel 导出服务
-│   └── utils/               # 工具函数
-│       └── security.py      #   密码哈希、JWT 编解码
-├── migrate_add_time_index.py        # 迁移脚本：补时间索引
-├── migrate_drop_process_blade_index.py   # 迁移脚本：删 process_log 死索引
-├── migrate_drop_flatness_blade_index.py  # 迁移脚本：删 flatness 死索引
-├── migrate_blade_notnull.py            # 迁移脚本：blade_id 改 NOT NULL + 去重
-├── init_db.sql              # 数据库初始化 SQL
-├── init_admin.py            # 管理员初始化脚本
-├── requirements.txt         # Python 依赖
-├── start.py                 # 启动入口（uvicorn）
-└── .env                     # 环境变量配置（敏感信息，不提交）
+│   ├── main.py                     # FastAPI 入口：CORS、路由注册、启动建表与初始化超管
+│   ├── config.py                   # Settings（从 .env 读取配置，启动时校验必填项）
+│   ├── database.py                 # 异步引擎、async_session、Base
+│   ├── models/
+│   │   ├── user.py                 # sys_user：用户（角色 / 上级 / 租户）
+│   │   ├── tenant.py               # sys_tenant：租户
+│   │   ├── device.py               # iot_device：从 JetLinks 同步的设备
+│   │   ├── device_user.py          # iot_device_user：设备-用户绑定
+│   │   ├── iot_event.py            # iot_process_log / iot_flatness_data / iot_alarm / iot_webhook_log
+│   │   └── operation_log.py        # sys_operation_log：操作审计日志
+│   ├── routers/
+│   │   ├── auth.py                 # /sys/login、/sys/token/refresh、/sys/user/changePassword
+│   │   ├── users.py                # /sys/user/*：用户 CRUD、重置密码、删除
+│   │   ├── tenants.py              # /sys/tenant/*：租户 CRUD
+│   │   ├── devices.py              # /iot/admin/device/*：设备同步、查询、绑定、扩展、租户分配
+│   │   ├── iot.py                  # /iot/*：加工日志、平面度、统计、告警、单条/批量下载
+│   │   ├── reports.py              # /iot/reports/*：加工/OEE/型号/告警报表与 Excel
+│   │   ├── webhook.py              # /webhook/event/*：JetLinks 事件接收（可选 Token 鉴权）+ 告警查询
+│   │   └── operation_logs.py       # /sys/operationLog/*：操作日志与类型列表（管理员）
+│   ├── schemas/
+│   │   ├── response.py             # 统一响应包装 Result
+│   │   └── webhook.py              # Webhook 请求体解析模型
+│   ├── services/
+│   │   ├── auth_service.py         # 登录校验、修改密码/账号名、初始化超管
+│   │   ├── user_service.py         # 用户 CRUD、密码修改、角色/组织链处理
+│   │   ├── tenant_service.py       # 租户 CRUD
+│   │   ├── device_service.py       # 设备同步落库、列表、绑定/解绑、租户分配、可见设备集合
+│   │   ├── jetlinks_service.py     # JetLinks 登录与设备/产品拉取（sync_devices / sync_products）
+│   │   ├── webhook_service.py      # 事件 upsert、告警入库、原始报文留档、告警查询
+│   │   ├── report_service.py       # 加工/OEE/型号/告警 Top 统计口径
+│   │   ├── excel_service.py        # openpyxl 报表与数据 Excel 生成
+│   │   └── operation_log_service.py# 操作审计日志写入与查询
+│   └── utils/
+│       ├── security.py             # bcrypt 密码工具、密码强度、JWT 签发/解码、鉴权依赖、上级链校验
+│       ├── ip.py                   # 获取客户端真实 IP
+│       └── logger.py               # 轮转日志（logs/iot_back.log，单文件 5MB，保留 10 份）
+├── migrate_add_time_index.py       # 存量库：补充时间索引与 (device_id, event_time) 复合索引
+├── migrate_drop_process_blade_index.py   # 存量库：删除 iot_process_log 死索引
+├── migrate_drop_flatness_blade_index.py  # 存量库：删除 iot_flatness_data 死索引
+├── migrate_blade_notnull.py        # 存量库：清理 blade_id 为 NULL 的行并改为 NOT NULL（可选去重）
+├── init_admin.py                   # 开发辅助脚本：创建 admin 或将其密码重置为 123
+├── requirements.txt                # Python 依赖
+├── start.py                        # 开发启动入口（uvicorn，reload=True）
+├── README.md
+└── .env                            # 环境变量（敏感信息，不提交到 git）
 ```
 
 ## 快速开始
@@ -68,12 +74,19 @@ iot_back/
 ### 环境要求
 
 - Python 3.10+
-- MySQL 8.0+
+- MySQL 8.0+（字符集建议 `utf8mb4`）
 
 ### 1. 创建数据库
+
+服务启动时通过 `Base.metadata.create_all` 自动建表（共 9 张表），但不会自动创建数据库本身，需先手动执行：
+
+```sql
+CREATE DATABASE IF NOT EXISTS iot DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+```
+
 ### 2. 配置环境变量
 
-复制并编辑 `.env` 文件：
+在项目根目录创建 `.env`（与 `start.py` 同级），必填项缺失时启动会直接报错并列出缺失的变量名：
 
 ```env
 # 数据库配置
@@ -83,10 +96,14 @@ DB_USER=root
 DB_PASSWORD=your_password
 DB_NAME=iot
 
-# JWT 配置
+# JWT 配置（Access Token 短期 + Refresh Token 长期）
 JWT_SECRET=your-secret-key-change-in-production
 JWT_ALGORITHM=HS256
-JWT_EXPIRE_HOURS=24
+ACCESS_TOKEN_EXPIRE_MINUTES=15
+REFRESH_TOKEN_EXPIRE_DAYS=1
+
+# Webhook 鉴权 Token（留空则不校验推送请求）
+WEBHOOK_TOKEN=
 
 # JetLinks 配置
 JETLINKS_BASE_URL=http://your-jetlinks-server:8848
@@ -99,91 +116,133 @@ HOST=0.0.0.0
 PORT=8080
 ```
 
-### 3. 安装依赖
+## 认证与会话
 
-```bash
-python -m venv .venv
-source .venv/bin/activate   # Linux/Mac
-# .venv\Scripts\activate    # Windows
-pip install -r requirements.txt
-```
+- **登录**：`POST /sys/login` 校验账号、状态、密码后签发双 Token：
+  - `token`（Access Token）：默认 15 分钟有效，放在请求头 `X-Access-Token`（也兼容 `Authorization: Bearer <token>`）。
+  - `refreshToken`（Refresh Token）：**1 天有效**，仅用于 `POST /sys/token/refresh`（请求头 `X-Refresh-Token`）换取新的 Access Token。
+  - 登录会话最长 **24 小时**（`REFRESH_TOKEN_EXPIRE_DAYS=1`，从登录或修改个人资料重新签发 Token 时开始计时）：一天内 Access Token 过期会自动刷新、无需重新登录；超过 24 小时 Refresh Token 失效，前端跳转登录页重新输入密码。
+- **密码不过期**：系统不设密码有效期，不会强制用户定期修改密码。
+- **修改个人资料**：`PUT /sys/user/changePassword` 可单独或同时修改账号名与密码；改密码必须校验原密码，新密码需满足「长度 ≥ 5 且包含大写字母/小写字母/数字/特殊字符中至少 3 种」；改账号名无需原密码但需保持唯一。已登录用户修改成功后后端会重新签发 Token 返回前端。
+- **默认管理员**：服务启动时 `ensure_admin_user` 自动兜底创建超管账号，账号名 `admin`，初始密码取自 `.env` 的 `JETLINKS_PASSWORD`；生产环境请首次登录后立即修改。`init_admin.py` 是开发辅助脚本，运行会把 `admin` 重置为超管且密码改为 `123`，请勿在生产环境随意执行。
 
-### 4. 启动服务
+## 数据库表
 
-```bash
-python start.py
-```
+| 表名 | 说明 |
+| --- | --- |
+| `sys_user` | 用户：账号、bcrypt 密码、角色（`superadmin` / `admin` / `employee`）、上级 `parent_id`、租户 `tenant_id`、状态 |
+| `sys_tenant` | 租户 |
+| `sys_operation_log` | 操作审计日志（账号、操作类型、详情、IP、时间） |
+| `iot_device` | 从 JetLinks 同步的设备（名称、产品、状态、租户归属等） |
+| `iot_device_user` | 设备与用户的绑定关系 |
+| `iot_process_log` | 叶片加工日志，唯一键 `(device_id, blade_id)`，含操作员、起止时间、总时长、前后平面度、铣磨深度、分段耗时、功率等 |
+| `iot_flatness_data` | 平面度测量数据，唯一键 `(device_id, blade_id, process_stage)`，`process_stage` 为 `before` / `after`，含 max/min/pv/rms 及孔位角度与值（JSON） |
+| `iot_alarm` | 告警记录（按条追加，`alarm_content` 为空表示恢复） |
+| `iot_webhook_log` | Webhook 原始推送报文留档，用于追溯排错 |
 
-服务启动后：
+## Webhook 数据接入
 
-| 地址                          | 说明             |
-| --------------------------- | -------------- |
-| http://localhost:8080       | API 服务         |
-| http://localhost:8080/docs  | Swagger API 文档 |
-| http://localhost:8080/redoc | ReDoc API 文档   |
+JetLinks 推送地址位于 `/webhook/event/*`；当 `.env` 设置了 `WEBHOOK_TOKEN` 时，请求必须携带请求头 `X-Webhook-Token`，留空则不校验。
+
+| 端点 | 说明 |
+| --- | --- |
+| `POST /webhook/event/process_log` | 接收加工日志，按 `(device_id, blade_id)` 做 `INSERT ... ON DUPLICATE KEY UPDATE` 幂等 upsert；`device_id` / `blade_id` 为空则跳过。遇到瞬时数据库错误按 0.5s → 1s → 2s 退避重试。 |
+| `POST /webhook/event/flatness_data` | 接收平面度数据，按 `(device_id, blade_id, process_stage)` 幂等 upsert。 |
+| `POST /webhook/event/alarm` | 接收告警，支持 JSON 与 `key:value` 多行纯文本，解析后追加写入 `iot_alarm`。 |
+| `POST /webhook/event/device_state` | 接收设备在线状态（纯文本 `deviceId: xxx / online: True`），更新 `iot_device.state_value` / `state_text`。 |
+| `GET /webhook/event/alarms` | 需登录；查询本地告警（支持 `device_id`、`start_time`、`end_time` 毫秒时间戳与 `limit`），按当前用户可见设备过滤，供首页告警面板使用。 |
+
+- `process_log` / `flatness_data` 推送若无法解析为 JSON、告警既非 JSON 也无法按键值文本解析、或设备状态缺少 `deviceId` / `online` 时，原始报文会记录到 `iot_webhook_log` 留档并正常返回，不影响推送方。
+
+## 权限与数据隔离
+
+- 角色层级：`superadmin`（可操作所有用户/设备/租户）→ `admin` → `employee`，上下级通过 `sys_user.parent_id` 表达。
+- `require_auth` 要求登录；`require_admin` 仅允许 `admin` / `superadmin`；`check_in_my_chain` 沿 `parent_id` 向上校验目标用户是否在当前操作者名下（超管例外）。
+- 可见设备集合由 `device_service.get_my_device_ids` 统一计算：超管可见全部设备；普通用户/管理员可见自己绑定的设备，并递归包含所有下级用户绑定的设备。
+- 所有 `/iot/*` 查询、统计、告警与报表都会将可见设备集合下推到 SQL 过滤（并在 Python 侧兜底），详情接口按主键查回后仍会再次校验，防止越权。
+- 设备列表按租户隔离：非超管用户若归属了租户，则只看到该租户下的设备；管理员可将设备分配给租户（取消分配即 `tenantId` 为空/0 时会清空该设备的全部用户绑定），并可绑定/解绑用户（绑定会沿用户链向上级联写入绑定关系，解绑会级联清理所有下级用户）。写操作都会记录到 `sys_operation_log`。
+
+## API 一览
+
+返回结构说明：认证、用户、租户、设备管理、操作日志与 Webhook 接口使用 `schemas/response.py` 的 `Result` 包装（`success` / `code` / `message` / `result`，失败时多返回 `code=500`）；`/iot/*` 数据、统计、告警接口与 `/iot/reports/*` 报表接口直接返回业务字典（如 `{success, results, total, page, pageSize}`、`{success, rows}` 或 `{success, data}`），失败时返回 `{success: false, message}`，具体结构以 `/docs` 为准。
+
+| 模块 | 路径前缀 | 主要端点 |
+| --- | --- | --- |
+| 根路径 | `/` | `GET /` 服务状态 |
+| 认证 | `/sys` | `POST /sys/login`、`POST /sys/token/refresh`、`PUT /sys/user/changePassword` |
+| 用户管理 | `/sys/user` | `GET /sys/user/list`、`POST /add`、`PUT /edit`（重置密码）、`DELETE /delete` |
+| 租户管理 | `/sys/tenant` | `GET /list`、`POST /add`、`PUT /edit`、`DELETE /delete` |
+| 设备管理 | `/iot/admin/device` | `POST /syncAll`、`/sync`、`/syncProducts`；`GET /list`、`/withBladeData`、`/myDeviceIds`、`/userDeviceIds/{user_id}`、`/{device_id}`、`/allBindings`、`/user/extension/all`、`/user/extension/{user_id}`；`POST /bindUser`、`/unbindUser`、`/cleanUserBindings/{user_id}`、`/user/assignTenant`、`/user/extension`、`/user/extension/delete/{user_id}`；`PUT /assign/{device_id}`（设备分配租户） |
+| IoT 数据 | `/iot` | `GET /process-log/blades`、`/process-log/detail/{log_id}`、`/flatness/blades`、`/flatness/detail/{flatness_id}`；`GET /process-log/download`、`/flatness/download`；`POST /process-log/batch-download`、`/flatness/batch-download` |
+| 统计与告警 | `/iot` | `GET /statistics/flatness`、`/statistics/device-detail`、`/statistics/device-names`、`/alarms` |
+| 报表中心 | `/iot/reports` | `GET /processing`、`/oee`、`/model`、`/alarm-top` 及各自 `/excel`；`GET /all/excel` 四合一工作簿。OEE 支持 `plannedHours`、`idealCycle` 参数，告警 Top 支持 `top` 参数；时间范围 `startTime` / `endTime`，筛选 `product` / `deviceName` |
+| Webhook | `/webhook/event` | 见「Webhook 数据接入」 |
+
+说明：
+- 列表与详情分离：加工日志 / 平面度列表接口仅返回摘要并支持后端分页（`page` / `pageSize`），点击某条后再按主键请求详情。
+- 平面度列表按 `(device_id, blade_id)` 聚合并只展示 `before` / `after` 均存在的叶片；分页时已处理边界，避免叶片被截断。
+- 合格标准全项目统一为加工后平面度 `after_flatness ≤ 0.5mm`。
+- 注册顺序上，设备模块所有字面路径均写在 `/{device_id}` 之前，避免被路径参数误匹配。
 
 ## 数据库迁移脚本（存量环境）
 
-平台启动时通过 `Base.metadata.create_all` 建表：**全新环境**会自动按模型创建表与索引，无需手动迁移；但对**已存在数据的存量环境**，`create_all` 不会给已存在的表补索引 / 改列属性，需运行以下脚本。
+全新环境建表时 `Base.metadata.create_all` 会按模型创建表与索引，无需运行迁移脚本；**已存在数据的存量库**不会自动补索引或改列属性，需要按需执行。所有脚本默认只做预检、不改动数据库，确认后再加 `--apply` / `--force`。
 
-> ⚠️ 运行前请务必对数据库做完整备份！部分脚本会删除历史数据或修改表结构。
+> ⚠️ 执行前请先完整备份数据库；部分脚本会删除历史数据或修改表结构。
 
 | 脚本 | 用途 | 用法 |
 | --- | --- | --- |
-| `migrate_add_time_index.py` | 为 `iot_process_log` / `iot_flatness_data` 补充时间索引（`event_time`、`device_id + event_time`）。全新环境无需运行；存量环境缺索引时运行。 | `python migrate_add_time_index.py --apply` |
-| `migrate_drop_process_blade_index.py` | 删除 `iot_process_log` 上已失效的 `(device_id, blade_id, event_time)` 死索引。 | `python migrate_drop_process_blade_index.py --apply` |
-| `migrate_drop_flatness_blade_index.py` | 删除 `iot_flatness_data` 上已失效的 `(device_id, blade_id, event_time)` 死索引。 | `python migrate_drop_flatness_blade_index.py --apply` |
-| `migrate_blade_notnull.py` | 清理 `blade_id` 为 NULL 的历史行，并对两表 `blade_id` 列 ALTER 为 NOT NULL（可选配合 `--dedup` 按唯一键去重、仅保留最新一条）。 | `python migrate_blade_notnull.py --force` |
+| `migrate_add_time_index.py` | 为 `iot_process_log` / `iot_flatness_data` 补 `event_time` 与 `(device_id, event_time)` 索引 | `python migrate_add_time_index.py --apply` |
+| `migrate_drop_process_blade_index.py` | 删除 `iot_process_log` 上已失效的 `(device_id, blade_id, event_time)` 死索引 | `python migrate_drop_process_blade_index.py --apply` |
+| `migrate_drop_flatness_blade_index.py` | 删除 `iot_flatness_data` 上已失效的 `(device_id, blade_id, event_time)` 死索引 | `python migrate_drop_flatness_blade_index.py --apply` |
+| `migrate_blade_notnull.py` | 清理 `blade_id` 为 NULL 的历史行并将两表 `blade_id` 改为 NOT NULL；`--dedup` 可按唯一键去重只留最新一条 | `python migrate_blade_notnull.py --dedup --force` |
 
-所有脚本均支持 **预检模式**：不带 `--apply` / `--force` 时仅统计并打印影响范围，**不改动数据库**，可先预检确认。脚本须在项目根目录、且已激活虚拟环境下运行（内部 `from app.database import ...`）：
+脚本需在 `iot_back` 目录下、已激活虚拟环境并配置好 `.env` 后运行：
 
 ```bash
 cd iot_back
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 
-# 索引：先预检再执行
-python migrate_add_time_index.py            # 预检：列出缺失索引
-python migrate_add_time_index.py --apply    # 执行：创建缺失索引
-
-# 死索引清理（幂等，可重复执行）
-python migrate_drop_process_blade_index.py --apply
-python migrate_drop_flatness_blade_index.py --apply
-
-# blade_id 改 NOT NULL：先预检 -> 确认无碍后 --force
-python migrate_blade_notnull.py             # 预检：统计 NULL 行 / 重复行
-python migrate_blade_notnull.py --dedup      # 预检：额外统计重复行
-python migrate_blade_notnull.py --force      # 执行：清理 NULL 行 + ALTER NOT NULL
-python migrate_blade_notnull.py --dedup --force  # 执行：清理 NULL 行 + 去重 + ALTER NOT NULL
+python migrate_add_time_index.py            # 预检
+python migrate_add_time_index.py --apply    # 执行
+python migrate_blade_notnull.py             # 预检 NULL 行
+python migrate_blade_notnull.py --dedup     # 预检 NULL 行 + 重复行
+python migrate_blade_notnull.py --dedup --force
 ```
 
-## API 概览
+## 启动与部署
 
-| 模块     | 路径前缀                         | 说明             |
-| ------ | ---------------------------- | -------------- |
-| 认证     | `/sys`                       | 登录、Token 刷新、修改密码 |
-| 用户管理   | `/sys/user`                  | 用户 CRUD        |
-| 租户管理   | `/sys/tenant`                | 租户 CRUD        |
-| 设备管理   | `/iot/admin/device`          | 设备 CRUD、主动同步（syncAll） |
-| IoT 数据 | `/iot`                       | 本地库查询（叶片/加工日志/平面度/统计/告警/下载；列表-详情分离、后端分页；`/agg` 别名、device/summary、device/status 已移除） |
-| 报表中心   | `/iot/reports`               | 加工/设备/OEE/型号/告警 报表与 Excel 导出 |
-| Webhook | `/webhook/event`             | 接收 JetLinks 推送（process_log / flatness_data / alarm / device_state）+ 告警查询 |
-| 操作日志   | `/sys/operationLog`          | 操作日志分页查询       |
-
-## 默认管理员
-
-首次启动时自动创建：
-
-- 账号名：`admin`
-- 密码：`admin123`
-
-> ⚠️ 生产环境请立即修改默认密码。
-
-## 生产部署
+### 开发启动
 
 ```bash
-# 使用多 worker 模式
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python start.py
+```
+
+服务启动后：
+
+| 地址 | 说明 |
+| --- | --- |
+| http://localhost:8080 | API 服务 |
+| http://localhost:8080/docs | Swagger API 文档 |
+| http://localhost:8080/redoc | ReDoc API 文档 |
+
+> 启动日志写入 `logs/iot_back.log`（自动轮转）。若数据库连接失败，服务会以降级模式启动并在 stderr 提示，数据库相关接口不可用。
+
+### 生产部署
+
+`start.py` 开启了 `reload=True`，仅适用于开发；生产建议使用多 worker 启动（不要带 reload）：
+
+```bash
 uvicorn app.main:app --host 0.0.0.0 --port 8080 --workers 4
 
-# 或使用 gunicorn
+# 或使用 gunicorn + uvicorn worker
 gunicorn app.main:app -w 4 -k uvicorn.workers.UvicornWorker -b 0.0.0.0:8080
 ```
+
+注意事项：
+- 后端路由本身不带 `/api` 前缀，由 Nginx 反代时去掉前缀（例如 `location /api/ { proxy_pass http://127.0.0.1:8080/; }`）。
+- `main.py` 中 CORS 目前为 `allow_origins=["*"]` 且 `allow_credentials=True`，生产环境建议改为明确的前端域名白名单。
+- `.env` 含数据库与 JetLinks 真实密码，切勿提交到代码仓库。

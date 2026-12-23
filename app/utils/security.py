@@ -80,18 +80,6 @@ def check_password_strength(password: str) -> str | None:
     return None
 
 
-def is_password_expired(pwd_update_time: datetime | None) -> bool:
-    """判断密码是否已过期"""
-    if settings.password_expire_days <= 0:
-        return False
-    if pwd_update_time is None:
-        return False
-    if pwd_update_time.tzinfo is None:
-        pwd_update_time = pwd_update_time.replace(tzinfo=timezone.utc)
-    expire_time = pwd_update_time + timedelta(days=settings.password_expire_days)
-    return datetime.now(timezone.utc) > expire_time
-
-
 # ==================== Access Token + Refresh Token ====================
 
 def create_access_token(user_id: str, username: str, role: str) -> str:

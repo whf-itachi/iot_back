@@ -4,7 +4,7 @@ import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..models.user import SysUser
-from ..utils.security import hash_password, verify_password, create_access_token, create_refresh_token, is_password_expired, check_password_strength
+from ..utils.security import hash_password, verify_password, create_access_token, create_refresh_token, check_password_strength
 
 
 async def login(db: AsyncSession, username: str, password: str) -> dict:
@@ -16,11 +16,6 @@ async def login(db: AsyncSession, username: str, password: str) -> dict:
         raise ValueError("用户已被禁用")
     if not verify_password(password, user.password):
         raise ValueError("密码错误")
-
-    # 检查密码是否过期
-    pwd_expired = is_password_expired(user.pwd_update_time)
-    if pwd_expired:
-        raise ValueError("PWD_EXPIRED:密码已过期，请修改密码后重新登录")
 
     role = user.role_type or "employee"
     access_token = create_access_token(user.id, user.username, role)

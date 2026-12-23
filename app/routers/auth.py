@@ -19,7 +19,7 @@ class LoginRequest(BaseModel):
 
 
 class ChangePwdRequest(BaseModel):
-    username: str = ""       # 未登录时（密码过期）需提供；已登录时可选，优先从 Token 取
+    username: str = ""       # 未登录场景兜底；已登录时可选，优先从 Token 取
     password: str | None = None    # 原密码：仅修改密码时提供
     newpassword: str | None = None # 新密码：仅修改密码时提供
     newusername: str | None = None  # 可选：同时修改账号名（姓名 realname 不允许在此修改）
@@ -31,10 +31,7 @@ async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
         data = await auth_service.login(db, req.username, req.password)
         return Result.ok(data, "登录成功")
     except ValueError as e:
-        msg = str(e)
-        if msg.startswith("PWD_EXPIRED:"):
-            return Result(code=4001, success=False, message=msg.replace("PWD_EXPIRED:", "", 1), result=None)
-        return Result.error(msg)
+        return Result.error(str(e))
 
 
 @router.post("/sys/token/refresh")
@@ -79,7 +76,7 @@ async def change_password(
     current_user: dict = Depends(get_current_user),
 ):
     """修改个人资料：可单独或同时修改密码与账号名。
-    已登录用户从 Token 取身份（优先 sub）；未登录用户（密码过期）需提供用户名+原密码。"""
+    已登录用户从 Token 取身份（优先 sub）；未登录用户需提供用户名与对应原密码/账号名。"""
     user_id = current_user.get("sub")
     username = current_user.get("username") or req.username
     if not user_id and not username:
