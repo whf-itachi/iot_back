@@ -112,12 +112,12 @@ class IotAlarm(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     device_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="设备ID")
-    alarm_content: Mapped[str] = mapped_column(Text, nullable=False, comment="报警内容")
-    alarm_time: Mapped[int | None] = mapped_column(BigInteger, index=True, comment="报警时间(毫秒时间戳)")
+    alarm_content: Mapped[str] = mapped_column(Text, nullable=False, comment="告警内容")
+    alarm_time: Mapped[int | None] = mapped_column(BigInteger, index=True, comment="告警时间(毫秒时间戳)")
 
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), comment="入库时间")
 
     __table_args__ = (
-        # 复合索引：覆盖「按设备 + 按报警时间范围/排序」高频查询（前缀 device_id 也支持单纯按设备查）
+        # 复合索引：覆盖「按设备 + 按告警时间范围/排序」高频查询（前缀 device_id 也支持单纯按设备查）
         Index("ix_iot_alarm_device_time", "device_id", "alarm_time"),
     )

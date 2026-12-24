@@ -1,4 +1,4 @@
-"""报表聚合查询服务 — 统计报表（加工统计 / OEE / 型号统计 / 报警Top10）
+"""报表聚合查询服务 — 统计报表（加工统计 / OEE / 型号统计 / 告警Top10）
 
 所有查询都强制走调用方传入的 `allowed_ids`（登录用户可访问的设备集合），
 确保数据隔离铁律：用户只能看到自己/下级设备的报表数据。
@@ -8,8 +8,8 @@ OEE 口径：占用时长=加工结束时间-加工开始时间（含工序间�
 可用率=加工占用总时长/(有生产天数×计划工时)，性能率=理论节拍×片数/加工占用总时长，
 质量率=合格片数/总片数，OEE=三者乘积。计划工时(默认8h/天)与理论节拍(默认平均占用时长)
 均可由调用方传入覆盖（详见 query_oee_statistics）。
-报警统计口径：仅统计非空 alarm_content 的告警记录（空内容=恢复，不计）。
-报警字符串拆分：alarm_content 为多条故障单行字符串，以 ' - '（横杠两侧带空格）
+告警统计口径：仅统计非空 alarm_content 的告警记录（空内容=恢复，不计）。
+告警字符串拆分：alarm_content 为多条故障单行字符串，以 ' - '（横杠两侧带空格）
 连接；为兼容历史数据亦兼容裸 '-'，统一按「空白+横杠+空白」拆分。
 """
 from datetime import datetime
@@ -271,7 +271,7 @@ async def _count_alarms(
 
 
 # ----------------------------------------------------------------------------
-# 1) 加工统计报表（合格率 + 报警统计 + OEE合格率维度）
+# 1) 加工统计报表（合格率 + 告警统计 + OEE合格率维度）
 # ----------------------------------------------------------------------------
 
 async def query_processing_statistics(
@@ -292,7 +292,7 @@ async def query_processing_statistics(
     rows = await _process_aggregates_by_device(db, dev_ids, start_ms, end_ms)
     metrics = _processing_from_rows(rows)
 
-    # 报警统计：与加工日志同一时间/设备范围，仅非空内容（dev_ids 已含设备名解析结果）
+    # 告警统计：与加工日志同一时间/设备范围，仅非空内容（dev_ids 已含设备名解析结果）
     alarm_count = await _count_alarms(db, dev_ids, start_ms, end_ms, count_nonempty=True)
 
     return {
@@ -607,7 +607,7 @@ async def query_model_statistics(
 
 
 # ----------------------------------------------------------------------------
-# 4) 报警频次 Top10 分析报告
+# 4) 告警频次 Top10 分析报告
 # ----------------------------------------------------------------------------
 
 async def query_alarm_top(
@@ -619,7 +619,7 @@ async def query_alarm_top(
     device_name: str | None = None,
     top: int = 10,
 ) -> dict:
-    """报警频次 TopN：过滤、按内容分组、按 '-' 拆分故障项全部下推 SQL。
+    """告警频次 TopN：过滤、按内容分组、按 '-' 拆分故障项全部下推 SQL。
 
     口径：
       - 仅统计 TRIM(alarm_content) <> '' 的记录（空内容=告警恢复，不计）；

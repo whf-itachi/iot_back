@@ -477,15 +477,15 @@ async def save_alarm(
     与加工日志/平面度不同：告警是显式字段的简单事件，不共享 save_event 的嵌套业务解析与审计日志逻辑。
     字段（显式，不做多种字段名猜测）：
       - device_id：设备ID（兼容 deviceId / sourceId / device_id / source_id）
-      - alarm_content：报警内容（固定取 alarm_content，位于 data 内或顶层）
-      - alarm_time：报警时间(毫秒)；优先 body.timestamp / scene.timestamp / data.alarm_time，缺失则取当前时间
+      - alarm_content：告警内容（固定取 alarm_content，位于 data 内或顶层）
+      - alarm_time：告警时间(毫秒)；优先 body.timestamp / scene.timestamp / data.alarm_time，缺失则取当前时间
     守卫：device_id 为空 / 非纯数字则跳过（返回 None）。alarm_content 允许为空（未提供存为空字符串）。
     同时记录原始推送日志到 iot_webhook_log 便于追溯（告警无 device_name，留空）。
     """
     # 设备ID（显式取值，兼容多种键名）
     device_id = str(body.get("device_id")).strip()
 
-    # 报警内容：固定字段，显式取值（兼容 data 内或顶层），不做多种猜测
+    # 告警内容：固定字段，显式取值（兼容 data 内或顶层），不做多种猜测
     data = body.get("data") if isinstance(body.get("data"), dict) else {}
     _ac = body.get("alarm_content")
     if _ac is None and isinstance(data, dict):
@@ -500,7 +500,7 @@ async def save_alarm(
         return None
     # 注意：alarm_content 允许为空（未提供时存为空字符串），不做跳过校验
 
-    # 报警时间：优先推送时间戳，其次 data.alarm_time，最后用当前时间
+    # 告警时间：优先推送时间戳，其次 data.alarm_time，最后用当前时间
     timestamp = int(body.get("timestamp") or 0)
     if not timestamp and isinstance(body.get("scene"), dict):
         timestamp = int(body["scene"].get("timestamp") or 0)
@@ -1260,9 +1260,9 @@ async def query_alarms(
     limit: int = 100,
     allowed_ids: set[str] | None = None,
 ) -> list[dict]:
-    """查询已存储的告警记录（按报警时间倒序，最新在前）
+    """查询已存储的告警记录（按告警时间倒序，最新在前）
 
-    start_time / end_time：报警时间范围过滤（毫秒时间戳，闭区间，均可选）。
+    start_time / end_time：告警时间范围过滤（毫秒时间戳，闭区间，均可选）。
     allowed_ids：仅返回这些设备 ID 的告警（用于按登录用户所属设备隔离数据）；为空集合时返回空列表。
     配合 device_id 使用时命中复合索引 (device_id, alarm_time)，性能友好。
     """
@@ -1371,7 +1371,7 @@ async def query_device_alarms(
             "end_time": bl.max_end,
         }
 
-    # 3) 告警查询（按报警时间倒序）+ 分页
+    # 3) 告警查询（按告警时间倒序）+ 分页
     page = max(1, page)
     page_size = max(1, page_size)
     offset_val = (page - 1) * page_size

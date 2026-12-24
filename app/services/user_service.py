@@ -1,11 +1,15 @@
 """用户管理服务 — 角色层级：superadmin -> operateadmin -> admin -> employee"""
 import uuid
 import datetime
+from fastapi import HTTPException
 from sqlalchemy import select, func, literal
 from sqlalchemy.ext.asyncio import AsyncSession
 from ..config import settings
 from ..models.user import SysUser
-from ..utils.security import hash_password, check_password_strength, ROLE_LEVEL, validate_user_parent
+from ..utils.security import (
+    hash_password, check_password_strength, ROLE_LEVEL, validate_user_parent,
+    get_db_role, check_in_my_chain,
+)
 
 # 上下级链最大深度（防御异常数据成环；正常业务链远小于该值）
 _MAX_SUBTREE_DEPTH = 100
@@ -35,6 +39,41 @@ async def get_subtree_ids(db: AsyncSession, root_id: str) -> set[str]:
     subtree = _subtree_cte(root_id)
     result = await db.execute(select(subtree.c.id))
     return {row[0] for row in result.all()}
+
+
+async def ensure_can_manage_user(db: AsyncSession, operator: dict, target_user_id: str) -> None:
+    """校验操作者是否有权管理目标用户。
+
+    - superadmin / operateadmin / employee：沿用 check_in_my_chain 规则；
+    - admin：可管理自己下级链上的员工与下级管理员（admin 可从属于 admin），
+      但只能操作下级链内的 employee / admin，不能操作链外或更高级别账号。
+    """
+    operator_id = operator.get("sub", "")
+    if operator_id == target_user_id:
+        return
+    operator_role = await get_db_role(db, operator_id)
+    if operator_role != "admin":
+        await check_in_my_chain(db, operator, target_user_id)
+        return
+    result = await db.execute(
+        select(SysUser.role_type, SysUser.parent_id).where(SysUser.id == target_user_id)
+    )
+    row = result.first()
+    if not row:
+        raise HTTPException(status_code=404, detail="目标用户不存在")
+    target_role, parent_id = row[0] or "", row[1]
+    if target_role not in ("employee", "admin"):
+        raise HTTPException(status_code=403, detail="无权操作该账号")
+    visited = {target_user_id}
+    cur = parent_id
+    while cur and cur not in visited:
+        if cur == operator_id:
+            return
+        visited.add(cur)
+        r = await db.execute(select(SysUser.parent_id).where(SysUser.id == cur))
+        rr = r.first()
+        cur = rr[0] if rr else None
+    raise HTTPException(status_code=403, detail="该用户不在您名下，无权操作")
 
 
 async def get_user_list(

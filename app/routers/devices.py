@@ -9,7 +9,7 @@ from ..utils.security import (
     ensure_can_grant_role, get_db_role, validate_user_parent,
 )
 from ..utils.ip import get_client_ip
-from ..services import device_service, operation_log_service
+from ..services import device_service, operation_log_service, user_service
 from ..models.user import SysUser
 from ..models.device import IotDevice
 from ..models.tenant import SysTenant
@@ -174,7 +174,7 @@ async def user_device_ids(
     current_user: dict = Depends(require_admin),
 ):
     try:
-        await check_in_my_chain(db, current_user, user_id)
+        await user_service.ensure_can_manage_user(db, current_user, user_id)
         ids = await device_service.get_user_device_ids(db, user_id)
         return Result.ok(ids)
     except HTTPException:
@@ -209,7 +209,7 @@ async def bind_user(
     try:
         device_id = body.get("deviceId")
         user_id = body.get("userId")
-        await check_in_my_chain(db, current_user, user_id)
+        await user_service.ensure_can_manage_user(db, current_user, user_id)
         scope = await _device_scope(db, current_user)
         if scope is not None and device_id not in scope:
             raise HTTPException(status_code=403, detail="无权操作该设备")
@@ -238,7 +238,7 @@ async def unbind_user(
     try:
         device_id = body.get("deviceId")
         user_id = body.get("userId")
-        await check_in_my_chain(db, current_user, user_id)
+        await user_service.ensure_can_manage_user(db, current_user, user_id)
         scope = await _device_scope(db, current_user)
         if scope is not None and device_id not in scope:
             raise HTTPException(status_code=403, detail="无权操作该设备")
@@ -265,7 +265,7 @@ async def clean_bindings(
     current_user: dict = Depends(require_admin),
 ):
     try:
-        await check_in_my_chain(db, current_user, user_id)
+        await user_service.ensure_can_manage_user(db, current_user, user_id)
         n = await device_service.clean_user_bindings(db, user_id)
         if n > 0:
             user_label = await _user_label(db, user_id)
@@ -312,7 +312,7 @@ async def assign_user_tenant(
         target_result = await db.execute(select(SysUser.id).where(SysUser.username == username))
         target_row = target_result.first()
         if target_row:
-            await check_in_my_chain(db, current_user, target_row[0])
+            await user_service.ensure_can_manage_user(db, current_user, target_row[0])
         # 检查是否真正发生变化
         old_result = await db.execute(select(SysUser.tenant_id).where(SysUser.username == username))
         old_row = old_result.first()
@@ -362,7 +362,7 @@ async def get_extension(
             operator_role = await get_db_role(db, current_user.get("sub", ""))
             if operator_role not in ("admin", "operateadmin", "superadmin"):
                 raise HTTPException(status_code=403, detail="无权查看该用户信息")
-            await check_in_my_chain(db, current_user, user_id)
+            await user_service.ensure_can_manage_user(db, current_user, user_id)
         data = await device_service.get_extension(db, user_id)
         return Result.ok(data)
     except HTTPException:
@@ -381,12 +381,14 @@ async def save_extension(
     """调整用户角色 / 上级账号。
 
     规则：
-    - 仅 superadmin / operateadmin 可调用（员工升级 admin 也只能由这两类角色操作）；
-    - superadmin 可授予全部角色，operateadmin 只能授予 admin / employee；
+    - superadmin / operateadmin 可按授予范围调整角色；admin 可把名下链内的
+      employee 转换为 admin，也可把名下无员工/下级的 admin 调整为 employee；
     - 不能修改自己的角色；
     - 保留上下级链：operateadmin 挂在 operateadmin / superadmin 下，admin 可挂在非员工账号下
       （admin / operateadmin / superadmin），员工只能挂在 admin 下；superadmin 无上级；
-      非 superadmin 只能把用户挂到自己或自己链内账号下；角色调整需通过从属关系与下级兼容性校验。
+      非 superadmin 只能把用户挂到自己或自己链内账号下；角色调整需通过从属关系与下级兼容性校验；
+    - 严格限制：名下有员工（或下级）账号的 admin 账号不能设置为 employee；
+    - admin 调整角色时不改变目标账号的所属上级，仅调整自己下级链内的 employee / admin。
     """
     try:
         user_id = body.get("userId")
@@ -397,10 +399,18 @@ async def save_extension(
         if not user_id or not role_type:
             raise HTTPException(status_code=400, detail="缺少 userId 或 roleType")
 
-        operator_role = await ensure_can_grant_role(db, current_user, role_type)
-        if operator_role not in ("operateadmin", "superadmin"):
-            raise HTTPException(status_code=403, detail="仅超级管理员或实施管理员可调整用户角色")
-        await check_in_my_chain(db, current_user, user_id)
+        db_operator_role = await get_db_role(db, operator_id)
+        if db_operator_role == "admin":
+            # admin 仅可把名下员工转为管理员，或在名下员工/管理员间调整
+            if role_type not in ("employee", "admin"):
+                raise HTTPException(status_code=403, detail="管理员只能将名下员工调整为管理员或员工")
+            operator_role = "admin"
+        else:
+            operator_role = await ensure_can_grant_role(db, current_user, role_type)
+            if operator_role not in ("operateadmin", "superadmin"):
+                raise HTTPException(status_code=403, detail="仅管理员及以上可调整用户角色")
+
+        await user_service.ensure_can_manage_user(db, current_user, user_id)
         if user_id == operator_id:
             raise HTTPException(status_code=403, detail="不能修改自己的角色")
 
@@ -408,7 +418,22 @@ async def save_extension(
         old_role = old.get("roleType") if old else None
         old_parent = old.get("parentId") if old else None
 
-        if role_type == "superadmin":
+        # 严格限制：名下有员工（或下级）账号的 admin 账号不能设置为员工
+        if role_type == "employee" and old_role == "admin":
+            child_roles = (await db.execute(
+                select(SysUser.role_type).where(SysUser.parent_id == user_id)
+            )).scalars().all()
+            if any((r or "") == "employee" for r in child_roles):
+                raise HTTPException(status_code=400, detail="该管理员名下仍有员工账号，不能设置为员工")
+            if child_roles:
+                raise HTTPException(status_code=400, detail="该管理员名下仍有下级账号，不能设置为员工")
+
+        if operator_role == "admin":
+            # 管理员仅在自己下级链内调整角色，不改变所属上级
+            parent_id = old_parent
+            if not parent_id:
+                raise HTTPException(status_code=400, detail="该账号未挂在管理员名下，无法调整角色")
+        elif role_type == "superadmin":
             parent_id = None
         elif role_type == "employee":
             if parent_id == "":
@@ -434,7 +459,7 @@ async def save_extension(
             db, user_id, role_type, parent_id,
             old_role=old_role, old_parent_id=old_parent,
         )
-        if parent_id and operator_role != "superadmin":
+        if parent_id and operator_role not in ("superadmin", "admin"):
             await check_in_my_chain(db, current_user, parent_id)
 
         if old_role == role_type and (old_parent or None) == (parent_id or None):

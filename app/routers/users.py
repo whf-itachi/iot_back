@@ -136,7 +136,7 @@ async def edit_user(
     仅管理员/上级可重置下级账号；修改本人资料请走 /sys/user/changePassword。"""
     if id == current_user.get("sub", ""):
         raise HTTPException(status_code=403, detail="不能通过用户编辑接口修改自己的账号，请使用个人资料修改")
-    await check_in_my_chain(db, current_user, id)
+    await user_service.ensure_can_manage_user(db, current_user, id)
 
     try:
         result = await db.execute(select(SysUser).where(SysUser.id == id))
@@ -177,7 +177,7 @@ async def delete_user(
 ):
     if id == current_user.get("sub"):
         raise HTTPException(status_code=400, detail="不能删除当前登录账号")
-    await check_in_my_chain(db, current_user, id)
+    await user_service.ensure_can_manage_user(db, current_user, id)
     try:
         result = await db.execute(select(SysUser).where(SysUser.id == id))
         user = result.scalar_one_or_none()

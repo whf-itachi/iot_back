@@ -353,7 +353,7 @@ def _write_processing_sheet(ws, data: dict, range_label: str, filter_label: str)
         ("叶片总数", data.get("total_blades", 0), "片"),
         ("合格数", data.get("qualified", 0), "片"),
         ("合格率", _fmt_pct(data.get("qualification_rate")), ""),
-        ("报警次数", data.get("alarm_count", 0), "次"),
+        ("告警次数", data.get("alarm_count", 0), "次"),
         ("平均加工后平面度", _num(data.get("avg_after_flatness"), 3), "mm"),
         ("平均总时长", _num(data.get("avg_total_duration"), 1), "Min"),
         ("质量率（OEE 维度）", _fmt_pct(data.get("qualification_rate")), "完整 OEE 见「设备OEE报告」"),
@@ -371,7 +371,7 @@ def _write_processing_sheet(ws, data: dict, range_label: str, filter_label: str)
 
 
 def build_processing_report_excel(data: dict, range_label: str, filter_label: str) -> bytes:
-    """加工统计报表（合格率 + 报警统计 + OEE合格率维度）。"""
+    """加工统计报表（合格率 + 告警统计 + OEE合格率维度）。"""
     wb = Workbook()
     ws = wb.active
     ws.title = "加工统计"
@@ -446,9 +446,9 @@ def build_model_report_excel(rows: list, range_label: str, filter_label: str) ->
 
 
 def build_alarm_top_excel(data: dict, range_label: str, filter_label: str) -> bytes:
-    """报警频次 Top10 分析报告。"""
+    """告警频次 Top10 分析报告。"""
     wb, ws, row = _new_report_workbook(
-        "报警频次Top10分析报告", f"统计区间：{range_label}    筛选：{filter_label}"
+        "告警频次Top10分析报告", f"统计区间：{range_label}    筛选：{filter_label}"
     )
     row = _kv_block(ws, row, [
         ("告警记录总数（非空）", data.get("total_records", 0), "条"),
@@ -513,7 +513,7 @@ def _write_model_sheet(ws, rows: list, range_label: str, filter_label: str) -> i
 
 
 def _write_alarm_sheet(ws, data: dict, range_label: str, filter_label: str) -> int:
-    row = _report_sheet_header(ws, "报警频次Top10分析报告", f"统计区间：{range_label}    筛选：{filter_label}")
+    row = _report_sheet_header(ws, "告警频次Top10分析报告", f"统计区间：{range_label}    筛选：{filter_label}")
     row = _kv_block(ws, row, [
         ("告警记录总数（非空）", data.get("total_records", 0), "条"),
         ("不同故障类型", data.get("distinct_faults", 0), "类"),
@@ -528,14 +528,14 @@ def _write_alarm_sheet(ws, data: dict, range_label: str, filter_label: str) -> i
 
 def build_all_reports_excel(processing, oee, model_rows, alarm_top,
                             range_label: str, filter_label: str) -> bytes:
-    """将加工统计 / OEE / 型号统计 / 报警Top10 整合到一个工作簿（四个工作表）。"""
+    """将加工统计 / OEE / 型号统计 / 告警Top10 整合到一个工作簿（四个工作表）。"""
     wb = Workbook()
     wb.remove(wb.active)
     specs = [
         ("加工统计", _write_processing_sheet, processing),
         ("OEE报告", _write_oee_sheet, oee),
         ("型号统计", _write_model_sheet, model_rows),
-        ("报警Top10", _write_alarm_sheet, alarm_top),
+        ("告警Top10", _write_alarm_sheet, alarm_top),
     ]
     for sheet_title, writer, payload in specs:
         ws = wb.create_sheet(sheet_title)

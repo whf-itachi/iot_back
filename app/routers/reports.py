@@ -1,4 +1,4 @@
-"""报表中心路由 — 统计报表（加工统计 / OEE / 型号统计 / 报警Top10）
+"""报表中心路由 — 统计报表（加工统计 / OEE / 型号统计 / 告警Top10）
 
 所有端点均要求登录鉴权，并强制按登录用户可访问的设备集合做数据隔离
 （复用 iot 路由的 `_get_allowed_device_ids` / `_parse_time_range`）。
@@ -210,7 +210,7 @@ async def reports_model_excel(
         return {"success": False, "message": str(e)}
 
 
-# ==================== 报警频次 Top10 ====================
+# ==================== 告警频次 Top10 ====================
 
 @router.get("/iot/reports/alarm-top")
 async def reports_alarm_top(
@@ -252,7 +252,7 @@ async def reports_alarm_top_excel(
         excel_data = build_alarm_top_excel(
             data, _range_label(start_ms, end_ms), _filter_label(product, deviceName)
         )
-        filename = f"报警频次Top{top}_{safe_filename(_ts_str(start_ms))}_{safe_filename(_ts_str(end_ms))}.xlsx"
+        filename = f"告警频次Top{top}_{safe_filename(_ts_str(start_ms))}_{safe_filename(_ts_str(end_ms))}.xlsx"
         return StreamingResponse(
             io.BytesIO(excel_data),
             media_type=_XLSX_MEDIA,
@@ -276,7 +276,7 @@ async def reports_all_excel(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_auth),
 ):
-    """将加工统计 / OEE / 型号统计 / 报警Top10 整合到一个 xlsx（四个工作表）。"""
+    """将加工统计 / OEE / 型号统计 / 告警Top10 整合到一个 xlsx（四个工作表）。"""
     try:
         allowed = await _get_allowed_device_ids(db, current_user)
         start_ms, end_ms = _parse_time_range(startTime, endTime)

@@ -122,7 +122,7 @@ async def receive_alarm(
 
     JetLinks 配置 webhook 订阅，将告警事件推送到本接口，并携带 X-Webhook-Token 头
     （值与 .env 的 WEBHOOK_TOKEN 一致；开发环境留空则不校验）。
-    推送到达即解析设备ID / 报警内容 / 报警时间，写入 iot_alarm 表。
+    推送到达即解析设备ID / 告警内容 / 告警时间，写入 iot_alarm 表。
     """
 
     raw_body = await request.body()
@@ -142,7 +142,7 @@ async def receive_alarm(
     try:
         event = await webhook_service.save_alarm(db=db, body=body, raw_body=raw_text)
         if event is None:
-            return Result.ok(None, "告警数据无效，已跳过（缺少设备ID或报警内容）")
+            return Result.ok(None, "告警数据无效，已跳过（缺少设备ID或告警内容）")
         logger.info(f"告警写入成功: id={event.id}, device={event.device_id}")
         return Result.ok({"id": event.id}, "告警已接收")
     except Exception as e:
@@ -293,13 +293,13 @@ async def receive_device_state(
 @router.get("/webhook/event/alarms")
 async def list_alarms(
     device_id: str | None = None,
-    start_time: int | None = Query(default=None, description="报警时间范围起点(毫秒时间戳，闭区间)"),
-    end_time: int | None = Query(default=None, description="报警时间范围终点(毫秒时间戳，闭区间)"),
+    start_time: int | None = Query(default=None, description="告警时间范围起点(毫秒时间戳，闭区间)"),
+    end_time: int | None = Query(default=None, description="告警时间范围终点(毫秒时间戳，闭区间)"),
     limit: int = Query(default=100, ge=1, le=1000, description="返回条数上限"),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_auth),
 ):
-    """查询已存储的告警记录（按报警时间倒序，支持按设备 + 时间范围过滤；仅返回当前用户所属设备的告警"""
+    """查询已存储的告警记录（按告警时间倒序，支持按设备 + 时间范围过滤；仅返回当前用户所属设备的告警"""
     try:
         # 防御性默认：未传时间范围时默认近一年，避免无边界全表扫描
         now_ms = int(datetime.now().timestamp() * 1000)
