@@ -219,6 +219,60 @@ CHILD_ROLES_BY_PARENT = {
     "employee": set(),
 }
 
+# 账号链中 admin 角色的最大数量：超管-实施管理员-管理员-管理员-员工（或仅一个管理员）
+MAX_ADMINS_IN_CHAIN = 2
+_HIERARCHY_MAX_DEPTH = 100
+
+
+async def _count_admin_ancestors(db: AsyncSession, parent_id: str | None) -> int:
+    """统计 parent_id 及其上级链上的 admin 账号数量（含 parent_id 本身）。"""
+    from ..models.user import SysUser
+    count = 0
+    visited: set[str] = set()
+    cur = parent_id
+    while cur and cur not in visited:
+        visited.add(cur)
+        r = await db.execute(
+            select(SysUser.role_type, SysUser.parent_id).where(SysUser.id == cur)
+        )
+        row = r.first()
+        if not row:
+            break
+        if (row[0] or "") == "admin":
+            count += 1
+        cur = row[1]
+    return count
+
+
+async def _max_admin_depth_below(db: AsyncSession, user_id: str | None) -> int:
+    """统计 user_id 名下子树中，任一下级路径上最多包含几个 admin 账号（不含 user_id 本人）。"""
+    from ..models.user import SysUser
+    if not user_id:
+        return 0
+    max_count = 0
+    frontier: list[tuple[str, int]] = [(user_id, 0)]
+    visited: set[str] = {user_id}
+    for _ in range(_HIERARCHY_MAX_DEPTH):
+        ids = [uid for uid, _cnt in frontier]
+        if not ids:
+            break
+        count_map = {uid: cnt for uid, cnt in frontier}
+        result = await db.execute(
+            select(SysUser.id, SysUser.role_type, SysUser.parent_id)
+            .where(SysUser.parent_id.in_(ids))
+        )
+        next_frontier: list[tuple[str, int]] = []
+        for cid, crole, cparent in result.all():
+            if cid in visited:
+                continue
+            visited.add(cid)
+            cnt = count_map.get(cparent, 0) + (1 if (crole or "") == "admin" else 0)
+            if cnt > max_count:
+                max_count = cnt
+            next_frontier.append((cid, cnt))
+        frontier = next_frontier
+    return max_count
+
 
 async def validate_user_children(
     db: AsyncSession, user_id: str, new_role: str, old_role: str | None = None
@@ -265,6 +319,7 @@ async def validate_user_parent(
     - employee 必须有上级且上级为 admin；
     - 其他角色上级可为空（兼容历史顶层数据），非空时必须在 ALLOWED_PARENT_ROLES 内；
     - 禁止上级指向自己或形成环；
+    - 账号链中最多两个 admin 账号（admin 下面最多再挂一级 admin）；
     - 兼容升级遗留：admin 升级为 operateadmin 后其名下原员工仍挂在 operateadmin 下，
       员工未变更上级时允许保留该历史关系。
     """
@@ -319,6 +374,18 @@ async def validate_user_parent(
         r = await db.execute(select(SysUser.parent_id).where(SysUser.id == cur))
         rr = r.first()
         cur = rr[0] if rr else None
+
+    # admin 层级限制：上级链 admin 数 + 本人 + 名下已有 admin 层级 <= MAX_ADMINS_IN_CHAIN
+    # 关系未变化时跳过，避免历史超限数据因无变更保存被误拦截
+    same_relation = old_role == role_type and (old_parent_id or None) == (parent_id or None)
+    if role_type == "admin" and not same_relation:
+        ancestors = await _count_admin_ancestors(db, parent_id)
+        below = await _max_admin_depth_below(db, user_id)
+        if ancestors + 1 + below > MAX_ADMINS_IN_CHAIN:
+            raise HTTPException(
+                status_code=400,
+                detail="账号链中最多只能有两个管理员账号（管理员下面最多再创建一级管理员）",
+            )
     return parent_id
 
 

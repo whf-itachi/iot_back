@@ -388,7 +388,7 @@ async def save_extension(
       （admin / operateadmin / superadmin），员工只能挂在 admin 下；superadmin 无上级；
       非 superadmin 只能把用户挂到自己或自己链内账号下；角色调整需通过从属关系与下级兼容性校验；
     - 严格限制：名下有员工（或下级）账号的 admin 账号不能设置为 employee；
-    - admin 调整角色时不改变目标账号的所属上级，仅调整自己下级链内的 employee / admin。
+    - admin 仅能在自己下级链内调整账号的角色与所属上级（上级只能选自己或自己名下的管理员）。
     """
     try:
         user_id = body.get("userId")
@@ -429,10 +429,17 @@ async def save_extension(
                 raise HTTPException(status_code=400, detail="该管理员名下仍有下级账号，不能设置为员工")
 
         if operator_role == "admin":
-            # 管理员仅在自己下级链内调整角色，不改变所属上级
-            parent_id = old_parent
+            # 管理员可在自己名下链内调整账号的所属上级（候选范围：自己或自己名下的管理员账号），
+            # 但目标账号必须始终留在自己的下级链内，不能挂到链外
+            if "parentId" in body:
+                parent_id = parent_id or None
+            else:
+                parent_id = old_parent
             if not parent_id:
                 raise HTTPException(status_code=400, detail="该账号未挂在管理员名下，无法调整角色")
+            subtree = await user_service.get_subtree_ids(db, operator_id)
+            if parent_id not in subtree:
+                raise HTTPException(status_code=403, detail="只能将账号挂在自己或自己名下的管理员账号下")
         elif role_type == "superadmin":
             parent_id = None
         elif role_type == "employee":

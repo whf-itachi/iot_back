@@ -164,11 +164,11 @@ JetLinks 推送地址位于 `/webhook/event/*`；当 `.env` 设置了 `WEBHOOK_T
   - `operateadmin` 实施管理员：驻场实施人员账号，权限等同管理员并额外可创建/管理 `admin` 账号（不可创建 `superadmin` / `operateadmin`）；
   - `admin` 管理员：客户管理账号，仅可创建/修改自己名下的 `employee`（员工）账号及绑定设备；
   - `employee` 员工：仅可查看加工/平面度/告警等数据，无用户管理权限。
-- 保留上下级链（`sys_user.parent_id`），但按角色严格限制从属关系：`superadmin` 无上级；`operateadmin` 只能挂在 `operateadmin` / `superadmin` 下；`admin` 可挂在非员工账号下（`admin` / `operateadmin` / `superadmin`）；`employee` 只能挂在 `admin` 下（员工下不能再挂人）。存量数据无需压平或清空 `parent_id`。
+- 保留上下级链（`sys_user.parent_id`），但按角色严格限制从属关系：`superadmin` 无上级；`operateadmin` 只能挂在 `operateadmin` / `superadmin` 下；`admin` 可挂在非员工账号下（`admin` / `operateadmin` / `superadmin`）；`employee` 只能挂在 `admin` 下（员工下不能再挂人）。**账号链中最多两个 `admin`**：从管理员往下最多再创建一级管理员，即 `超管-实施管理员-管理员-管理员-员工` 或 `超管-实施管理员-管理员-员工`，第三级管理员嵌套会被拒绝。
 - 账号角色修改同样校验从属关系：修改后的角色与上级不匹配、或名下有员工/不兼容下级的账号被降级（例如有员工的管理员降为员工）都会被拒绝。
 - 员工账号上限：每个管理员（`admin`）名下最多 `MAX_EMPLOYEES_PER_ADMIN`（默认 5）个员工账号，创建或调整为员工时超限会返回限制提示。
 - 用户管理可见范围：`GET /sys/user/list` 对 `superadmin` 返回全部账号；`operateadmin` / `admin` 仅返回本人及其下级链上的账号（`get_subtree_ids` 递归收集）；`employee` 仅返回本人。扩展信息列表 `/iot/admin/device/user/extension/all` 采用同样的可见范围过滤。
-- 角色调整（含员工升级为管理员）仅 `superadmin` / `operateadmin` 可操作；`superadmin` 可授予全部角色，`operateadmin` 只能授予 `admin` / `employee`；不能修改自己的角色。
+- 角色调整：`superadmin` 可授予全部角色，`operateadmin` 只能授予 `admin` / `employee`；`admin` 可把名下链内的 `employee` 转换为 `admin`（不改变原所属上级），也可把名下无员工/下级的 `admin` 调整为 `employee`；名下有员工或下级账号的 `admin` 严格禁止设置为 `employee`；不能修改自己的角色。
 - `require_auth` 要求登录；`require_admin` 允许 `admin` / `operateadmin` / `superadmin`（以数据库当前角色为准）；`check_in_my_chain` 沿 `parent_id` 链校验：超管可操作所有账号，其他角色只能操作自己下级链上且角色低于自己的账号，员工只能操作自己。
 - 可见设备集合由 `device_service.get_my_device_ids` 统一计算（身份只认 Token 的 `sub`，不接受用户名参数）：超管可见全部设备；其他角色可见自己及所有下级用户绑定的设备（沿链递归，因角色严格分级天然有界）。
 - 该设备集合已统一由后端下推并用于所有 `/iot/*` 查询、统计、告警与报表，以及设备管理接口：`GET /device/list`、`/withBladeData`、`/device/{device_id}`、`/myDeviceIds`、`GET /userDeviceIds/{user_id}`（另加 `check_in_my_chain`）、`GET /allBindings`、`POST /bindUser`、`/unbindUser`；前端不再按设备ID二次过滤，非超管无法通过参数伪造或直接请求访问范围外设备。所有接口均在 SQL 层过滤（Python 侧兜底），详情接口按主键查回后仍会再次校验。
